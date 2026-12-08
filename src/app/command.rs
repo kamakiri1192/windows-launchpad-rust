@@ -149,6 +149,7 @@ impl App {
             self.input_router.state(),
         );
         self.cancel_and_reset_scroll_input(super::update::ScrollLifecycleBoundary::HideWindow);
+        #[cfg(target_os = "macos")]
         let qa_enabled = self.qa_enabled();
         if let Some(r) = self.renderer.as_mut() {
             r.set_backdrop_capture_active(false);
