@@ -893,6 +893,7 @@ mod tests {
             "## VERIFY FIRST",
             "## ANSWER SHAPE",
             "## READABILITY AND IMAGES",
+            "## OUTPUT LANGUAGE",
             "## APPLICATION INFORMATION",
         ] {
             assert!(prompt.contains(heading), "missing heading {heading:?}");
@@ -928,10 +929,13 @@ mod tests {
             "how to recognize success",
             "warning before the action",
             "at most two tips or pitfalls",
+            "about a 1-2 minute read",
             "complete, accurate steps matter more than a hard length limit",
         ] {
             assert!(prompt.contains(requirement), "missing {requirement:?}");
         }
+        assert!(!prompt.contains("Japanese characters"));
+        assert!(!prompt.contains("English words"));
         assert!(!prompt.contains("For each major feature"));
         assert!(!prompt.contains("5. Integration with"));
     }
@@ -949,7 +953,9 @@ mod tests {
         assert!(prompt.contains("A file version is not necessarily the marketed app version"));
         assert!(prompt.contains("Do not invent a purpose, interface, or tutorial"));
         assert!(prompt.contains("system component, helper, or command-line tool"));
-        let verification = prompt.find("## VERIFY FIRST").expect("verification section");
+        let verification = prompt
+            .find("## VERIFY FIRST")
+            .expect("verification section");
         let answer = prompt.find("## ANSWER SHAPE").expect("answer section");
         assert!(verification < answer);
     }
@@ -984,6 +990,7 @@ mod tests {
             let prompt = build_chatgpt_prompt_for_locale(&launch_info(), locale);
             assert!(prompt.contains(&format!("natural {language} ({locale})")));
             assert!(prompt.contains("Translate the reader-facing headings too"));
+            assert!(prompt.contains(&format!("## OUTPUT LANGUAGE\n{language}, {locale}")));
         }
     }
 
@@ -992,9 +999,11 @@ mod tests {
         for locale in ["", "  \t\n"] {
             let prompt = build_chatgpt_prompt_for_locale(&launch_info(), locale);
             assert!(prompt.contains("natural English (en-US)"));
+            assert!(prompt.contains("## OUTPUT LANGUAGE\nEnglish, en-US"));
         }
         let prompt = build_chatgpt_prompt_for_locale(&launch_info(), " ja-JP ");
         assert!(prompt.contains("natural Japanese (ja-JP)"));
+        assert!(prompt.contains("## OUTPUT LANGUAGE\nJapanese, ja-JP"));
     }
 
     #[test]
