@@ -45,6 +45,7 @@
     { "at_ms": 6500, "type": "move", "target": { "kind": "context_menu_row", "index": 0 } },
     { "at_ms": 6550, "type": "pointer_down" },
     { "at_ms": 6600, "type": "pointer_up" },
+    { "at_ms": 7200, "type": "exit_edit_mode" },
 
     { "at_ms": 10000, "type": "move", "target": { "kind": "grid_item", "index": 0 } },
     { "at_ms": 10200, "type": "right_click" },

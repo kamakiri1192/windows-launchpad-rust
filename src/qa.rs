@@ -210,6 +210,12 @@ pub enum QaAction {
     Focus {
         focused: bool,
     },
+    Summon,
+    CloseRequested,
+    AssertLauncher {
+        visible: bool,
+        closing: bool,
+    },
     ToggleSettings,
     /// In-memory renderer fixture; manual darkness with automatic adaptation off.
     GlassDarkness {
@@ -779,6 +785,9 @@ pub struct QaLabelRecord {
 #[derive(Debug, Clone, Serialize)]
 pub struct QaFrameRecord {
     pub index: u64,
+    pub launcher_visible: bool,
+    pub launcher_closing: bool,
+    pub launcher_presentation: [f32; 4],
     pub animation_time_s: f32,
     pub labels: Vec<QaLabelRecord>,
     /// Physical [x, y, width, height] of each active settings thumb lens.
@@ -840,6 +849,9 @@ pub struct QaFrameRecord {
 }
 
 struct QaFrameState {
+    launcher_visible: bool,
+    launcher_closing: bool,
+    launcher_presentation: [f32; 4],
     animation_time_s: f32,
     labels: Vec<QaLabelRecord>,
     settings_slider_lenses: Vec<[f32; 4]>,
@@ -1132,6 +1144,9 @@ impl QaRunner {
             .and_then(|scroll| folder_scroll_input_target_x.map(|target| scroll.0 - target));
         self.frames.push(QaFrameRecord {
             index: self.frame_index,
+            launcher_visible: state.launcher_visible,
+            launcher_closing: state.launcher_closing,
+            launcher_presentation: state.launcher_presentation,
             animation_time_s: state.animation_time_s,
             labels: state.labels,
             settings_toggle_lenses: state.settings_toggle_lenses,
@@ -1694,6 +1709,20 @@ impl App {
                 self.relayout();
             }
             QaAction::Focus { focused } => self.handle_action(AppAction::Focused(focused)),
+            QaAction::Summon => self.handle_action(AppAction::Summon),
+            QaAction::CloseRequested => self.handle_action(AppAction::CloseRequested),
+            QaAction::AssertLauncher { visible, closing } => {
+                let elapsed_ms = self.qa_runner.as_ref().map(|runner| runner.next_capture_ms);
+                assert_eq!(
+                    self.visible, visible,
+                    "QA launcher visibility at {elapsed_ms:?}ms"
+                );
+                assert_eq!(
+                    self.launch_presentation.is_closing(),
+                    closing,
+                    "QA launcher dismissal at {elapsed_ms:?}ms"
+                );
+            }
             QaAction::ToggleSettings => self.handle_action(AppAction::ToggleSettings),
             QaAction::GlassDarkness { value } => {
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -1785,19 +1814,11 @@ impl App {
                 self.handle_action(AppAction::Keyboard(KeyAction::CommitFolderRename));
             }
             QaAction::Escape => {
-                let action = if self.settings_panel_active() {
-                    KeyAction::CloseSettings
-                } else if self.folders.rename.is_some() {
-                    KeyAction::CancelFolderRename
-                } else if self.editing {
-                    KeyAction::ExitEditMode
-                } else if self.context_menu.is_active() {
-                    KeyAction::CloseContextMenu
-                } else if self.folders.is_active() {
-                    KeyAction::CloseFolder
-                } else {
-                    KeyAction::None
-                };
+                let action = self.classify_keyboard_action(
+                    false,
+                    Some(winit::keyboard::KeyCode::Escape),
+                    None,
+                );
                 self.handle_action(AppAction::Keyboard(action));
             }
             QaAction::ExitEditMode => {
@@ -2264,6 +2285,9 @@ impl App {
             .collect();
         let labels = self.qa_label_records();
         self.qa_runner.as_mut()?.next_capture_path(QaFrameState {
+            launcher_visible: self.visible,
+            launcher_closing: self.launch_presentation.is_closing(),
+            launcher_presentation: self.launch_presentation.shader_values(),
             settings_slider_lenses: self
                 .render_model
                 .glass

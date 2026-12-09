@@ -86,7 +86,7 @@ jobs:
         github.event.action != 'labeled' &&
         contains(github.event.pull_request.labels.*.name, 'ci:macos')
       )
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout
