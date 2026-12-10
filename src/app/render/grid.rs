@@ -513,7 +513,11 @@ fn split_folder_glass_surfaces(
             if !excluded_folder_ids.contains(&surface.id) {
                 folders.push(surface);
             }
-        } else {
+        } else if surface.behavior != GlassBehavior::Scrolling {
+            // Keep only non-scrolling base geometry (the fixed page frame).
+            // Merging scrolling app tile halos into the fixed frame's smooth
+            // union distorts and drops the frame's rim/refraction whenever
+            // tiles pass near its edges.
             base.push(surface);
         }
     }
@@ -672,7 +676,9 @@ mod tests {
         );
         fit_folder_glass_to_tile(&mut overlay, 84.0, 19.0);
 
-        assert!(base.iter().any(|surface| surface.id == app_id));
+        assert_eq!(base.len(), 1);
+        assert_eq!(base[0].behavior, GlassBehavior::FixedFrame);
+        assert!(!base.iter().any(|surface| surface.id == app_id));
         assert!(!base.iter().any(|surface| surface.id == folder_id));
         assert_eq!(overlay[0].behavior, GlassBehavior::ClipOnly);
         assert_eq!(overlay[1].id, folder_id);

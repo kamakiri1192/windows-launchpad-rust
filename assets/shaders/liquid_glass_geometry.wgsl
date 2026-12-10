@@ -330,12 +330,14 @@ fn fs_main(@builtin(position) frag_coord: vec4<f32>) -> FsOut {
     let control_alpha = alpha * (1.0 - smoothstep(-2.0, 0.0, cd));
     let clipped_alpha = max(frame_clipped, control_alpha) * scene.opacity;
 
+    // Compute SDF derivatives in uniform control flow before early return so
+    // boundary 2x2 quads never read inactive helper-lane derivatives.
+    let dx = dpdx(sd);
+    let dy = dpdy(sd);
+
     if clipped_alpha < 0.01 || sd >= 0.0 || u.thickness <= 0.0 {
         return empty_output();
     }
-
-    let dx = dpdx(sd);
-    let dy = dpdy(sd);
     let n_cos = max(u.thickness + sd, 0.0) / u.thickness;
     let n_sin = sqrt(max(0.0, 1.0 - n_cos * n_cos));
     let normal = normalize(vec3<f32>(dx * n_cos, dy * n_cos, n_sin));
