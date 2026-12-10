@@ -405,9 +405,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 * u.light_intensity
                 * (0.25 + rim * 1.65)
                 * (1.0 + u.activation);
-            let caustic_phase = sin((screen_uv.x * 19.0 + screen_uv.y * 13.0 + u.scroll_x * 0.012) * 6.28318);
             let caustic = pow(clamp(length(height_gradient) * 18.0 + rim * 0.45, 0.0, 1.0), 2.0)
-                * (0.55 + 0.45 * caustic_phase)
+                * 0.55
                 * u.light_intensity
                 * (1.0 + 0.5 * u.activation);
             final_rgb += vec3<f32>(1.0, 0.96, 0.88) * specular;

@@ -153,12 +153,12 @@ fn fs_main(in: VsOut) -> FsOut {
     let frame_sd = sdf_rrect(pixel - clip.center, clip.size * 0.5, clip.radius);
     let alpha = (1.0 - smoothstep(-2.0, 0.0, sd))
         * (1.0 - smoothstep(-2.0, 0.0, frame_sd));
+    // Compute SDF derivatives in uniform control flow before early return.
+    let dx = dpdx(sd);
+    let dy = dpdy(sd);
     if alpha < 0.01 || sd >= 0.0 || u.thickness <= 0.0 {
         return empty_output();
     }
-
-    let dx = dpdx(sd);
-    let dy = dpdy(sd);
     let n_cos = max(u.thickness + sd, 0.0) / u.thickness;
     let n_sin = sqrt(max(0.0, 1.0 - n_cos * n_cos));
     let normal = normalize(vec3<f32>(dx * n_cos, dy * n_cos, n_sin));
