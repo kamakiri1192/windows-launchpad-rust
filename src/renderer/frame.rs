@@ -196,7 +196,7 @@ impl Renderer {
             .saturating_sub(self.dragged_text_instance_count);
 
         let profile_scope = self.gpu_profiler.begin("grid_tile_fill", &mut encoder);
-        {
+        if normal_tile_count > 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tile fill pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -217,13 +217,11 @@ impl Renderer {
             // Normal color tiles. The dragged tile, if any, is withheld and
             // drawn again after badges so its lifted visual unit stays above
             // every non-dragged edit badge.
-            if normal_tile_count > 0 {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.instance_buffer.buffer().slice(..));
-                // 6 verts per quad (two tris), instance_count quads.
-                pass.draw(0..6, 0..normal_tile_count);
-            }
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.instance_buffer.buffer().slice(..));
+            // 6 verts per quad (two tris), instance_count quads.
+            pass.draw(0..6, 0..normal_tile_count);
         }
         self.gpu_profiler.end(&mut encoder, profile_scope);
 
@@ -239,7 +237,7 @@ impl Renderer {
         self.gpu_profiler.end(&mut encoder, profile_scope);
 
         let profile_scope = self.gpu_profiler.begin("grid_icons_text", &mut encoder);
-        {
+        if normal_icon_count > 0 || normal_text_count > 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("grid icon and text pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -309,30 +307,28 @@ impl Renderer {
         );
         self.gpu_profiler.end(&mut encoder, profile_scope);
         let profile_scope = self.gpu_profiler.begin("edit_badge_ink", &mut encoder);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("edit badge foreground pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scene_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if self.badge_instance_buffer.len() > 0 {
-                if let Some(buf) = self.badge_instance_buffer.as_ref() {
-                    pass.set_pipeline(&self.control_pipeline);
-                    pass.set_bind_group(0, &self.control_bind_group, &[]);
-                    pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..6, 0..self.badge_instance_buffer.len());
-                }
+        if self.badge_instance_buffer.len() > 0 {
+            if let Some(buf) = self.badge_instance_buffer.as_ref() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("edit badge foreground pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: scene_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.control_pipeline);
+                pass.set_bind_group(0, &self.control_bind_group, &[]);
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..6, 0..self.badge_instance_buffer.len());
             }
         }
         self.gpu_profiler.end(&mut encoder, profile_scope);
@@ -347,7 +343,7 @@ impl Renderer {
         let profile_scope = self
             .gpu_profiler
             .begin("top_level_drag_overlay", &mut encoder);
-        {
+        if top_level_drag_active || drag_icon_active || self.dragged_text_instance_count > 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("drag overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -434,6 +430,9 @@ impl Renderer {
         }
 
         let profile_scope = self.gpu_profiler.begin("control_content", &mut encoder);
+        if self.control_instance_buffer.len() > 0
+            || self.gear_instance_buffer.len() > 0
+            || self.control_text_instance_buffer.len() > 0
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("control overlay pass"),
@@ -720,36 +719,34 @@ impl Renderer {
             // wiggling and while reorder springs move the base rect.
             self.liquid_glass
                 .render_modal_badges(&self.queue, &mut encoder, &view, args.time);
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("modal edit badge foreground pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_scissor_rect(
-                    content_scissor.0,
-                    content_scissor.1,
-                    content_scissor.2,
-                    content_scissor.3,
-                );
-                if self.modal_badge_instance_buffer.len() > 0 {
-                    if let Some(buf) = self.modal_badge_instance_buffer.as_ref() {
-                        pass.set_pipeline(&self.control_pipeline);
-                        pass.set_bind_group(0, &self.control_bind_group, &[]);
-                        pass.set_vertex_buffer(0, buf.slice(..));
-                        pass.draw(0..6, 0..self.modal_badge_instance_buffer.len());
-                    }
+            if self.modal_badge_instance_buffer.len() > 0 {
+                if let Some(buf) = self.modal_badge_instance_buffer.as_ref() {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("modal edit badge foreground pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_scissor_rect(
+                        content_scissor.0,
+                        content_scissor.1,
+                        content_scissor.2,
+                        content_scissor.3,
+                    );
+                    pass.set_pipeline(&self.control_pipeline);
+                    pass.set_bind_group(0, &self.control_bind_group, &[]);
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..6, 0..self.modal_badge_instance_buffer.len());
                 }
             }
 

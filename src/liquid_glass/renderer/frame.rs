@@ -134,15 +134,9 @@ impl LiquidGlassRenderer {
             && !self.debug.disable_blur
             && global_blur.level_count > 0;
 
-        // Each blur pass runs in its OWN command encoder. wgpu groups all
-        // passes in a single encoder into one "usage scope", and a texture
-        // may not be both RESOURCE and COLOR_TARGET within that scope. Since a
-        // dual-Kawase pyramid feeds each pass's output into the next pass's
-        // input (L2 is written by down then read by up), we must split scopes
-        // by submitting one encoder per pass.
-        // Downsample: backdrop -> L1 -> ... -> L(k-1). down[i] reads the
-        // backdrop for i==0 else levels[i-1], and writes levels[i].
-        let mut blur_commands = Vec::with_capacity(global_blur.level_count * 2);
+        // wgpu tracks texture usage scopes per render pass, so the entire
+        // Dual-Kawase pyramid can run inside the caller's frame encoder with
+        // no extra command encoders or queue submission.
         if refreshed_global_blur {
             queue.write_buffer(
                 &self.blur_uniform_buffer,
@@ -152,8 +146,8 @@ impl LiquidGlassRenderer {
                     _pad: [0.0; 3],
                 }),
             );
-            blur_commands.extend(encode_blur_profile(
-                device,
+            encode_blur_profile(
+                encoder,
                 profiler,
                 &self.blur_downsample_pipeline,
                 &self.blur_upsample_pipeline,
@@ -162,56 +156,205 @@ impl LiquidGlassRenderer {
                 &self.blur_down_bind_groups,
                 &self.blur_up_bind_groups,
                 global_blur.level_count,
-                "liquid glass global blur",
                 GLOBAL_BLUR_DOWN_SCOPES,
                 GLOBAL_BLUR_UP_SCOPES,
-            ));
-        }
-        if !blur_commands.is_empty() {
-            queue.submit(blur_commands);
-        }
-        if refreshed_global_blur {
+            );
             self.blur_dirty = false;
         }
         let refreshed_blur = refreshed_global_blur;
 
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
+        let use_full_pass = force_full || self.params.presentation[0] < 1.0;
+
         let geometry_key = self.geometry_key(scroll_x);
         let refreshed_geometry = self.last_geometry_key != Some(geometry_key);
         if refreshed_geometry {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("liquid glass geometry pass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.geometry_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.geometry_tint_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                ],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.geometry_pipeline);
-            pass.set_bind_group(0, &self.geometry_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            let use_regional_culling =
+                !use_full_pass && !cfg!(target_os = "windows") && self.active_base_shapes.len() > 1;
+            if use_regional_culling {
+                let regions =
+                    geometry_regions::base_regions(&self.active_base_shapes, (width, height), true);
+                let stride = std::mem::size_of::<GlassShape>();
+                let alignment = device.limits().min_storage_buffer_offset_alignment as usize;
+                let cache = &mut self.base_regional_cache;
+                cache.packed.clear();
+                cache.slices.clear();
+                // Most interior cells reduce to the single FixedFrame shape;
+                // store that 1-shape slice once at offset 0 and share its
+                // bind group across every interior region.
+                let mut frame_only_slice: Option<(u64, u64)> = None;
+                for rect in regions {
+                    geometry_regions::contributing_shapes_into(
+                        &self.active_base_shapes,
+                        scroll_x,
+                        self.params.blend,
+                        rect,
+                        &mut cache.shape_scratch,
+                    );
+                    if cache.shape_scratch.is_empty() {
+                        continue;
+                    }
+                    if cache.shape_scratch.len() == 1
+                        && cache.shape_scratch[0].is_frame()
+                        && self.active_base_shapes.first() == Some(&cache.shape_scratch[0])
+                    {
+                        let (offset, size) = frame_only_slice.unwrap_or_else(|| {
+                            while cache.packed.len() * stride % alignment != 0 {
+                                cache.packed.push(cache.shape_scratch[0]);
+                            }
+                            let offset = (cache.packed.len() * stride) as u64;
+                            let size = stride as u64;
+                            cache.packed.push(cache.shape_scratch[0]);
+                            frame_only_slice = Some((offset, size));
+                            (offset, size)
+                        });
+                        cache.slices.push((rect, offset, size));
+                        continue;
+                    }
+                    while cache.packed.len() * stride % alignment != 0 {
+                        cache.packed.push(cache.shape_scratch[0]);
+                    }
+                    let offset = (cache.packed.len() * stride) as u64;
+                    let size = (cache.shape_scratch.len() * stride) as u64;
+                    cache.packed.extend_from_slice(&cache.shape_scratch);
+                    cache.slices.push((rect, offset, size));
+                }
+                if cache.packed.len() > self.base_regional_shape_capacity {
+                    self.base_regional_shape_capacity =
+                        next_shape_capacity(self.base_regional_shape_capacity, cache.packed.len());
+                    self.base_regional_shape_buffer = create_shape_buffer_with_capacity(
+                        device,
+                        self.base_regional_shape_capacity,
+                        "liquid glass base regional shape buffer",
+                    );
+                    cache.clear_bind_groups();
+                }
+                if !cache.packed.is_empty() {
+                    queue.write_buffer(
+                        &self.base_regional_shape_buffer,
+                        0,
+                        bytemuck::cast_slice(&cache.packed),
+                    );
+                }
+                cache.trim_bind_groups_if_needed();
+                for &(_, offset, size) in &cache.slices {
+                    cache.bind_groups.entry((offset, size)).or_insert_with(|| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("base regional geometry"),
+                            layout: &self.geometry_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &self.base_regional_shape_buffer,
+                                        offset,
+                                        size: std::num::NonZeroU64::new(size),
+                                    }),
+                                },
+                            ],
+                        })
+                    });
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("liquid glass geometry pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.geometry_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.geometry_tint_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.geometry_pipeline);
+                let mut last_binding: Option<(u64, u64)> = None;
+                for &((x, y, w, h), offset, size) in &cache.slices {
+                    let key = (offset, size);
+                    if last_binding != Some(key) {
+                        if let Some(group) = cache.bind_groups.get(&key) {
+                            pass.set_bind_group(0, group, &[]);
+                            last_binding = Some(key);
+                        }
+                    }
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+            } else {
+                let scissor = if use_full_pass {
+                    Some((0, 0, width, height))
+                } else {
+                    geometry_regions::base_regions(&self.active_base_shapes, (width, height), false)
+                        .into_iter()
+                        .next()
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("liquid glass geometry pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.geometry_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.geometry_tint_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_bind_group(0, &self.geometry_bind_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+            }
             self.last_geometry_key = Some(geometry_key);
         }
 
-        {
+        let final_scissor = if use_full_pass || self.debug.flags() != 0 {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::base_regions(&self.active_base_shapes, (width, height), false)
+                .into_iter()
+                .next()
+        };
+        if let Some((x, y, w, h)) = final_scissor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -230,6 +373,9 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.final_bind_group, &[]);
+            if !use_full_pass && self.debug.flags() == 0 {
+                pass.set_scissor_rect(x, y, w, h);
+            }
             pass.draw(0..3, 0..1);
         }
 
@@ -352,64 +498,73 @@ impl LiquidGlassRenderer {
             };
             let stride = std::mem::size_of::<GlassShape>();
             let alignment = device.limits().min_storage_buffer_offset_alignment as usize;
-            let mut packed = Vec::new();
-            let mut slices = Vec::new();
             let keep_full_union =
                 force_full || cfg!(target_os = "windows") || self.params.presentation[0] < 1.0;
+            let cache = &mut self.grid_regional_cache;
+            cache.packed.clear();
+            cache.slices.clear();
             for rect in regions {
                 // On Windows preserve every sequential union operation: even
                 // mix(b, a, 1) can round differently from a in shader codegen.
                 // The strict GPU reference, not algebra alone, is authoritative.
-                if keep_full_union && !packed.is_empty() {
+                if keep_full_union && !cache.packed.is_empty() {
                     // Every region uses the same immutable shape range. Upload
                     // it once instead of duplicating it for each Windows band.
-                    slices.push((rect, 0, (self.active_grid_shapes.len() * stride) as u64));
+                    cache
+                        .slices
+                        .push((rect, 0, (self.active_grid_shapes.len() * stride) as u64));
                     continue;
                 }
-                let shapes = if keep_full_union {
-                    self.active_grid_shapes.clone()
+                if keep_full_union {
+                    cache.shape_scratch.clear();
+                    cache
+                        .shape_scratch
+                        .extend_from_slice(&self.active_grid_shapes);
                 } else {
-                    geometry_regions::contributing_shapes(
+                    geometry_regions::contributing_shapes_into(
                         &self.active_grid_shapes,
                         scroll_x,
                         self.params.blend,
                         rect,
-                    )
-                };
-                if shapes.is_empty() {
+                        &mut cache.shape_scratch,
+                    );
+                }
+                if cache.shape_scratch.is_empty() {
                     continue;
                 }
-                while packed.len() * stride % alignment != 0 {
-                    packed.push(shapes[0]);
+                while cache.packed.len() * stride % alignment != 0 {
+                    cache.packed.push(cache.shape_scratch[0]);
                 }
-                let offset = (packed.len() * stride) as u64;
-                let size = (shapes.len() * stride) as u64;
-                packed.extend(shapes);
-                slices.push((rect, offset, size));
+                let offset = (cache.packed.len() * stride) as u64;
+                let size = (cache.shape_scratch.len() * stride) as u64;
+                cache.packed.extend_from_slice(&cache.shape_scratch);
+                cache.slices.push((rect, offset, size));
             }
-            if packed.len() > self.grid_overlay_shape_capacity {
+            if cache.packed.len() > self.grid_overlay_shape_capacity {
                 self.grid_overlay_shape_capacity =
-                    next_shape_capacity(self.grid_overlay_shape_capacity, packed.len());
+                    next_shape_capacity(self.grid_overlay_shape_capacity, cache.packed.len());
                 self.grid_overlay_shape_buffer = create_shape_buffer_with_capacity(
                     device,
                     self.grid_overlay_shape_capacity,
                     "grid regional shapes",
                 );
+                cache.clear_bind_groups();
             }
-            if !packed.is_empty() {
+            if !cache.packed.is_empty() {
                 queue.write_buffer(
                     &self.grid_overlay_shape_buffer,
                     0,
-                    bytemuck::cast_slice(&packed),
+                    bytemuck::cast_slice(&cache.packed),
                 );
             }
             // Separate binding ranges make arrayLength expose exactly this
-            // region's shapes. Uniforms and all SDF/material equations remain
-            // shared. All writes precede the single existing geometry pass.
-            let batches: Vec<_> = slices
-                .into_iter()
-                .map(|(rect, offset, size)| {
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            // region's shapes. Reuse bind groups across frames for the same
+            // `(offset, size)` range so steady scrolling/wiggle creates zero
+            // new bind groups per frame.
+            cache.trim_bind_groups_if_needed();
+            for &(_, offset, size) in &cache.slices {
+                cache.bind_groups.entry((offset, size)).or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("grid regional geometry"),
                         layout: &self.geometry_bind_group_layout,
                         entries: &[
@@ -426,10 +581,9 @@ impl LiquidGlassRenderer {
                                 }),
                             },
                         ],
-                    });
-                    (rect, group)
-                })
-                .collect();
+                    })
+                });
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass grid overlay geometry pass"),
                 color_attachments: &[
@@ -458,15 +612,34 @@ impl LiquidGlassRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.geometry_pipeline);
-            for ((x, y, w, h), group) in &batches {
-                pass.set_bind_group(0, group, &[]);
-                pass.set_scissor_rect(*x, *y, *w, *h);
+            let mut last_binding: Option<(u64, u64)> = None;
+            for &((x, y, w, h), offset, size) in &cache.slices {
+                let key = (offset, size);
+                if last_binding != Some(key) {
+                    if let Some(group) = cache.bind_groups.get(&key) {
+                        pass.set_bind_group(0, group, &[]);
+                        last_binding = Some(key);
+                    }
+                }
+                pass.set_scissor_rect(x, y, w, h);
                 pass.draw(0..3, 0..1);
             }
             self.grid_geometry_uniforms = Some(uniforms);
         }
 
-        {
+        let final_scissor =
+            if force_full || self.params.presentation[0] < 1.0 || self.debug.flags() != 0 {
+                Some((0, 0, width, height))
+            } else {
+                geometry_regions::bounding_scissor(
+                    &self.active_grid_shapes,
+                    scroll_x,
+                    self.params.blend,
+                    0.0,
+                    (width, height),
+                )
+            };
+        if let Some((x, y, w, h)) = final_scissor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass grid overlay final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -485,6 +658,9 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.grid_overlay_final_bind_group, &[]);
+            if !force_full && self.params.presentation[0] >= 1.0 && self.debug.flags() == 0 {
+                pass.set_scissor_rect(x, y, w, h);
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -506,6 +682,21 @@ impl LiquidGlassRenderer {
 
         self.grid_geometry_uniforms = None;
         let (width, height) = self.texture_size;
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
+        let scissor = if force_full {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.drag_overlay_shapes,
+                0.0,
+                self.params.blend,
+                0.0,
+                (width, height),
+            )
+        };
         let uniforms = uniforms_from_params(
             &self.params,
             self.debug,
@@ -550,12 +741,15 @@ impl LiquidGlassRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.geometry_pipeline);
-            pass.set_bind_group(0, &self.drag_overlay_geometry_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if let Some((x, y, w, h)) = scissor {
+                pass.set_pipeline(&self.geometry_pipeline);
+                pass.set_bind_group(0, &self.drag_overlay_geometry_bind_group, &[]);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..1);
+            }
         }
 
-        {
+        if scissor.is_some() || self.debug.flags() != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass drag overlay final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -574,6 +768,11 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.drag_overlay_final_bind_group, &[]);
+            if self.debug.flags() == 0 {
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -645,7 +844,18 @@ impl LiquidGlassRenderer {
             pass.draw(0..6, 1..self.badge_shape_count);
         }
 
-        {
+        let badge_scissor = if self.debug.flags() != 0 {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.active_badge_shapes,
+                scroll_x,
+                self.params.blend,
+                0.0,
+                (width, height),
+            )
+        };
+        if let Some((x, y, w, h)) = badge_scissor {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass badge final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -664,6 +874,9 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.badge_final_bind_group, &[]);
+            if self.debug.flags() == 0 {
+                pass.set_scissor_rect(x, y, w, h);
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -681,6 +894,13 @@ impl LiquidGlassRenderer {
 
         self.grid_geometry_uniforms = None;
         let (width, height) = self.texture_size;
+        let scissor = geometry_regions::bounding_scissor(
+            &self.modal_badge_shapes,
+            0.0,
+            self.params.blend,
+            0.0,
+            (width, height),
+        );
         let uniforms = uniforms_from_params(
             &self.params,
             self.debug,
@@ -725,12 +945,15 @@ impl LiquidGlassRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.geometry_pipeline);
-            pass.set_bind_group(0, &self.modal_badge_geometry_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if let Some((x, y, w, h)) = scissor {
+                pass.set_pipeline(&self.geometry_pipeline);
+                pass.set_bind_group(0, &self.modal_badge_geometry_bind_group, &[]);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..1);
+            }
         }
 
-        {
+        if scissor.is_some() || self.debug.flags() != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass modal badge final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -749,6 +972,11 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.modal_badge_final_bind_group, &[]);
+            if self.debug.flags() == 0 {
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -797,6 +1025,13 @@ impl LiquidGlassRenderer {
             .wrapping_add(self.params.thickness.to_bits() as u64)
             .wrapping_add(self.params.refractive_index.to_bits() as u64)
             .wrapping_add(self.params.blend.to_bits() as u64);
+        let scissor = geometry_regions::bounding_scissor(
+            &self.control_shapes,
+            0.0,
+            self.params.blend,
+            0.0,
+            (width, height),
+        );
         let geometry_changed = current_key != self.control_geometry_rendered_key;
         if geometry_changed {
             {
@@ -827,14 +1062,17 @@ impl LiquidGlassRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.geometry_pipeline);
-                pass.set_bind_group(0, &self.control_geometry_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_bind_group(0, &self.control_geometry_bind_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
             }
             self.control_geometry_rendered_key = current_key;
         }
 
-        {
+        if scissor.is_some() || self.debug.flags() != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass control final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -853,6 +1091,11 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.control_final_bind_group, &[]);
+            if self.debug.flags() == 0 {
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -912,7 +1155,22 @@ impl LiquidGlassRenderer {
             bytemuck::bytes_of(&uniforms),
         );
 
-        if self.settings_control_geometry_dirty {
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
+        let scissor = if force_full {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.settings_control_shapes,
+                0.0,
+                self.params.blend,
+                0.0,
+                (width, height),
+            )
+        };
+        if self.settings_control_geometry_dirty || force_full {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("liquid glass settings control geometry pass"),
@@ -941,32 +1199,40 @@ impl LiquidGlassRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.geometry_pipeline);
-                pass.set_bind_group(0, &self.settings_control_geometry_bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_bind_group(0, &self.settings_control_geometry_bind_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
             }
             self.settings_control_geometry_dirty = false;
         }
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("liquid glass settings control final pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.settings_control_final_pipeline);
-        pass.set_bind_group(0, &self.settings_control_final_bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        if let Some((x, y, w, h)) = scissor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("liquid glass settings control final pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.settings_control_final_pipeline);
+            pass.set_bind_group(0, &self.settings_control_final_bind_group, &[]);
+            if !force_full {
+                pass.set_scissor_rect(x, y, w, h);
+            }
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// Render the settings/folder modal glass from the shared modal-shape
@@ -986,8 +1252,11 @@ impl LiquidGlassRenderer {
             return;
         }
 
-        self.grid_geometry_uniforms = None;
         let (width, height) = self.texture_size;
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
         let mut uniforms = uniforms_from_params(
             &self.params,
             self.debug,
@@ -1016,40 +1285,72 @@ impl LiquidGlassRenderer {
             bytemuck::bytes_of(&uniforms),
         );
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("liquid glass settings panel geometry pass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.overlay_geometry_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.overlay_tint_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                ],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.geometry_pipeline);
-            pass.set_bind_group(0, &self.settings_panel_geometry_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        let scissor = if force_full {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.settings_panel_shapes,
+                0.0,
+                self.params.blend,
+                0.0,
+                (width, height),
+            )
+        };
+        let geometry_key = [
+            uniforms.thickness,
+            uniforms.refractive_index,
+            uniforms.blend,
+            uniforms.max_displacement,
+            uniforms.glass_color[0],
+            uniforms.glass_color[1],
+            uniforms.glass_color[2],
+            uniforms.glass_color[3],
+        ];
+        let reuse_geometry = !force_full && self.modal_geometry_key == Some(geometry_key);
+        if !reuse_geometry {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("liquid glass settings panel geometry pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.modal_geometry_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.modal_tint_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_pipeline(&self.geometry_pipeline);
+                    pass.set_bind_group(0, &self.settings_panel_geometry_bind_group, &[]);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+            self.modal_geometry_key = Some(geometry_key);
+            #[cfg(test)]
+            {
+                self.modal_geometry_passes += 1;
+            }
         }
 
-        {
+        if scissor.is_some() || self.debug.flags() != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass settings panel final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1073,6 +1374,11 @@ impl LiquidGlassRenderer {
                 &self.modal_final_bind_group
             };
             pass.set_bind_group(0, final_bind_group, &[]);
+            if !force_full && self.debug.flags() == 0 {
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -1188,12 +1494,42 @@ impl LiquidGlassRenderer {
         }
         // The settings/menu completed-scene cache must never be overwritten
         // by the post-track checkpoint. No blur/flatten pass is needed here.
+        // `fs_toggle` refracts by at most 2.5 px around each thumb, so copying
+        // only the padded thumb ROI avoids full-viewport copies on 4K displays.
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
+        let copy_rect = if force_full {
+            Some((0, 0, self.texture_size.0, self.texture_size.1))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.settings_control_shapes,
+                0.0,
+                self.params.blend,
+                16.0,
+                self.texture_size,
+            )
+        };
+        let Some((x, y, w, h)) = copy_rect else {
+            return;
+        };
         encoder.copy_texture_to_texture(
-            pre_settings_control_scene.as_image_copy(),
-            self.settings_control_scene_texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: pre_settings_control_scene,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.settings_control_scene_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
             wgpu::Extent3d {
-                width: self.texture_size.0,
-                height: self.texture_size.1,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
@@ -1227,12 +1563,26 @@ impl LiquidGlassRenderer {
             }),
         );
 
-        let mut commands = Vec::with_capacity(8);
-        let mut copy_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("liquid glass context menu pre-menu scene copy encoder"),
+        let profile = self.blur_profile(blur_radius);
+        let run_blur = !self.debug.disable_blur && profile.level_count > 0;
+        if run_blur {
+            queue.write_buffer(
+                &self.context_menu_blur_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&BlurUniforms {
+                    sample_scale: profile.sample_scale,
+                    _pad: [0.0; 3],
+                }),
+            );
+        }
+
+        // Encode copy + flatten + Dual-Kawase pyramid into a single command
+        // encoder instead of 8 separate encoders and timestamp resolves.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("liquid glass completed-scene blur encoder"),
         });
-        let copy_scope = profiler.begin("completed_scene_copy", &mut copy_encoder);
-        copy_encoder.copy_texture_to_texture(
+        let copy_scope = profiler.begin("completed_scene_copy", &mut encoder);
+        encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: pre_scene,
                 mip_level: 0,
@@ -1259,16 +1609,11 @@ impl LiquidGlassRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        profiler.end(&mut copy_encoder, copy_scope);
-        profiler.resolve(&mut copy_encoder);
-        commands.push(copy_encoder.finish());
+        profiler.end(&mut encoder, copy_scope);
 
-        let mut flatten_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("liquid glass context menu scene flatten encoder"),
-        });
-        let flatten_scope = profiler.begin_pass("completed_scene_flatten", &mut flatten_encoder);
+        let flatten_scope = profiler.begin_pass("completed_scene_flatten", &mut encoder);
         {
-            let mut pass = flatten_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass context menu scene flatten pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.context_menu_source_view,
@@ -1289,22 +1634,11 @@ impl LiquidGlassRenderer {
             pass.set_bind_group(0, &self.context_menu_flatten_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        profiler.end(&mut flatten_encoder, flatten_scope);
-        profiler.resolve(&mut flatten_encoder);
-        commands.push(flatten_encoder.finish());
+        profiler.end(&mut encoder, flatten_scope);
 
-        let profile = self.blur_profile(blur_radius);
-        if !self.debug.disable_blur && profile.level_count > 0 {
-            queue.write_buffer(
-                &self.context_menu_blur_uniform_buffer,
-                0,
-                bytemuck::bytes_of(&BlurUniforms {
-                    sample_scale: profile.sample_scale,
-                    _pad: [0.0; 3],
-                }),
-            );
-            commands.extend(encode_blur_profile(
-                device,
+        if run_blur {
+            encode_blur_profile(
+                &mut encoder,
                 profiler,
                 &self.blur_downsample_pipeline,
                 &self.blur_upsample_pipeline,
@@ -1313,12 +1647,12 @@ impl LiquidGlassRenderer {
                 &self.context_menu_blur_down_bind_groups,
                 &self.context_menu_blur_up_bind_groups,
                 profile.level_count,
-                "liquid glass context menu completed-scene blur",
                 COMPLETED_BLUR_DOWN_SCOPES,
                 COMPLETED_BLUR_UP_SCOPES,
-            ));
+            );
         }
-        queue.submit(commands);
+        profiler.resolve(&mut encoder);
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Compute the region-of-interest rectangles for a completed-scene chain
@@ -1447,6 +1781,21 @@ impl LiquidGlassRenderer {
 
         self.grid_geometry_uniforms = None;
         let (width, height) = self.texture_size;
+        #[cfg(test)]
+        let force_full = self.force_full_grid_redraw;
+        #[cfg(not(test))]
+        let force_full = false;
+        let scissor = if force_full {
+            Some((0, 0, width, height))
+        } else {
+            geometry_regions::bounding_scissor(
+                &self.context_menu_shapes,
+                0.0,
+                self.params.blend,
+                0.0,
+                (width, height),
+            )
+        };
         let mut uniforms = uniforms_from_params(
             &self.params,
             self.debug,
@@ -1500,12 +1849,15 @@ impl LiquidGlassRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.geometry_pipeline);
-            pass.set_bind_group(0, &self.context_menu_geometry_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if let Some((x, y, w, h)) = scissor {
+                pass.set_pipeline(&self.geometry_pipeline);
+                pass.set_bind_group(0, &self.context_menu_geometry_bind_group, &[]);
+                pass.set_scissor_rect(x, y, w, h);
+                pass.draw(0..3, 0..1);
+            }
         }
 
-        {
+        if scissor.is_some() || self.debug.flags() != 0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("liquid glass context menu final pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1524,6 +1876,11 @@ impl LiquidGlassRenderer {
             });
             pass.set_pipeline(&self.final_pipeline);
             pass.set_bind_group(0, &self.context_menu_final_bind_group, &[]);
+            if !force_full && self.debug.flags() == 0 {
+                if let Some((x, y, w, h)) = scissor {
+                    pass.set_scissor_rect(x, y, w, h);
+                }
+            }
             pass.draw(0..3, 0..1);
         }
     }
@@ -1560,14 +1917,13 @@ struct CompletedSceneRoi {
 }
 
 /// Build one complete downsample + upsample chain into a full-resolution
-/// output. The shared pyramid is only scratch storage; callers must bind the
-/// returned `output` texture in the final material pass, never an intermediate
-/// level from `levels`.
-///
+/// output inside the caller's command encoder. The shared pyramid is only
+/// scratch storage; callers must bind the returned `output` texture in the
+/// final material pass, never an intermediate level from `levels`.
 #[allow(clippy::too_many_arguments)]
 fn encode_blur_profile(
-    device: &wgpu::Device,
-    profiler: &mut GpuProfilerState,
+    encoder: &mut wgpu::CommandEncoder,
+    profiler: &GpuProfilerState,
     downsample_pipeline: &wgpu::RenderPipeline,
     upsample_pipeline: &wgpu::RenderPipeline,
     levels: &[(wgpu::Texture, wgpu::TextureView); 3],
@@ -1575,22 +1931,17 @@ fn encode_blur_profile(
     down_bind_groups: &[wgpu::BindGroup; 3],
     up_bind_groups: &[wgpu::BindGroup; 3],
     level_count: usize,
-    label_prefix: &str,
     down_scopes: [&'static str; 3],
     up_scopes: [&'static str; 3],
-) -> Vec<wgpu::CommandBuffer> {
+) {
     debug_assert!((1..=3).contains(&level_count));
-    let mut commands = Vec::with_capacity(level_count * 2);
 
     for i in 0..level_count {
-        let label = format!("{label_prefix} downsample L{i}->L{}", i + 1);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(label.as_str()),
-        });
-        let profile_scope = profiler.begin_pass(down_scopes[i], &mut encoder);
+        let label = down_scopes[i];
+        let profile_scope = profiler.begin_pass(label, encoder);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label.as_str()),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &levels[i].1,
                     depth_slice: None,
@@ -1609,9 +1960,7 @@ fn encode_blur_profile(
             pass.set_bind_group(0, &down_bind_groups[i], &[]);
             pass.draw(0..3, 0..1);
         }
-        profiler.end(&mut encoder, profile_scope);
-        profiler.resolve(&mut encoder);
-        commands.push(encoder.finish());
+        profiler.end(encoder, profile_scope);
     }
 
     for j in 0..level_count {
@@ -1621,18 +1970,11 @@ fn encode_blur_profile(
             &levels[level_count - 2 - j].1
         };
         let bind_index = 3 - level_count + j;
-        let label = format!(
-            "{label_prefix} upsample L{}->L{}",
-            level_count - j,
-            level_count - 1 - j
-        );
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some(label.as_str()),
-        });
-        let profile_scope = profiler.begin_pass(up_scopes[j], &mut encoder);
+        let label = up_scopes[j];
+        let profile_scope = profiler.begin_pass(label, encoder);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label.as_str()),
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: destination,
                     depth_slice: None,
@@ -1651,12 +1993,8 @@ fn encode_blur_profile(
             pass.set_bind_group(0, &up_bind_groups[bind_index], &[]);
             pass.draw(0..3, 0..1);
         }
-        profiler.end(&mut encoder, profile_scope);
-        profiler.resolve(&mut encoder);
-        commands.push(encoder.finish());
+        profiler.end(encoder, profile_scope);
     }
-
-    commands
 }
 
 /// Union of a lane's shape bounds in screen space, clipped to the viewport.

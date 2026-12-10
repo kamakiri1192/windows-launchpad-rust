@@ -6,8 +6,11 @@
 //! The Liquid Glass resource owner performs exact dirty checks and updates its
 //! persistent storage buffers only when a shape actually changes.
 
+use std::collections::HashMap;
+
 use crate::liquid_glass::geometry::GlassShape;
 use crate::ui_model::geometry::Rect;
+use crate::ui_model::ids::UiId;
 use crate::ui_model::render_model::{
     ControlKind, GlassBehavior, GlassLayer, GlassSurface, GlyphLane, GlyphView, IconSource,
     IconView, InkLane, InkView, RenderModel, TileView,
@@ -47,13 +50,23 @@ fn shape_for(surface: &GlassSurface) -> GlassShape {
     shape
 }
 
-fn grid_overlay_shape(surface: &GlassSurface, tiles: &[TileView]) -> GlassShape {
+fn wiggling_owner_map(tiles: &[TileView]) -> HashMap<&UiId, &TileView> {
+    let mut map = HashMap::new();
+    for tile in tiles {
+        if tile.motion.flags & crate::ui_model::grid::TileAnim::FLAG_WIGGLE != 0 {
+            map.entry(&tile.id).or_insert(tile);
+        }
+    }
+    map
+}
+
+fn grid_overlay_shape(
+    surface: &GlassSurface,
+    wiggling_owners: &HashMap<&UiId, &TileView>,
+) -> GlassShape {
     let center = [surface.rect.center().x, surface.rect.center().y];
     let size = [surface.rect.width, surface.rect.height];
-    let animated_parent = tiles.iter().find(|tile| {
-        tile.id == surface.id
-            && tile.motion.flags & crate::ui_model::grid::TileAnim::FLAG_WIGGLE != 0
-    });
+    let animated_parent = wiggling_owners.get(&surface.id).copied();
     let mut shape = if let Some(tile) = animated_parent {
         if surface.behavior == GlassBehavior::Control {
             GlassShape::animated_control_rounded_rect(
@@ -216,19 +229,23 @@ fn glyph_quad(view: &GlyphView) -> GlyphQuad {
 /// Labels and shadows keep stable owner IDs even while a dragged tile moves
 /// to the end of its draw list. Only edit-mode labels follow that owner's
 /// spring position and GPU motion; other text retains its previous geometry.
-fn glyph_quad_with_owner(view: &GlyphView, owners: &[TileView]) -> GlyphQuad {
+fn glyph_quad_with_owner(
+    view: &GlyphView,
+    wiggling_owners: &HashMap<&UiId, &TileView>,
+) -> GlyphQuad {
     let mut quad = glyph_quad(view);
+    if wiggling_owners.is_empty() {
+        return quad;
+    }
     let Some(home) = view.presentation_pivot else {
         return quad;
     };
-    if let Some(owner) = owners.iter().find(|tile| tile.id == view.id) {
-        if owner.motion.flags & crate::ui_model::grid::TileAnim::FLAG_WIGGLE != 0 {
-            let center = owner.rect.center();
-            quad.x += center.x - home.x;
-            quad.y += center.y - home.y;
-            quad.clip_radius[1..3].copy_from_slice(&[center.x, center.y]);
-            quad.motion = owner.motion.shader_payload();
-        }
+    if let Some(owner) = wiggling_owners.get(&view.id).copied() {
+        let center = owner.rect.center();
+        quad.x += center.x - home.x;
+        quad.y += center.y - home.y;
+        quad.clip_radius[1..3].copy_from_slice(&[center.x, center.y]);
+        quad.motion = owner.motion.shader_payload();
     }
     quad
 }
@@ -280,6 +297,7 @@ impl Renderer {
     /// Compare only the model lanes composited below a completed-scene
     /// checkpoint. `for_menu` keeps the settings/modal lanes that render
     /// between the settings checkpoint and the context-menu checkpoint.
+    #[cfg(test)]
     fn below_lanes_differ(a: &RenderModel, b: &RenderModel, for_menu: bool) -> bool {
         if a.tiles != b.tiles || a.icons != b.icons || a.text != b.text || a.controls != b.controls
         {
@@ -323,17 +341,18 @@ impl Renderer {
 
     pub fn prepare(&mut self, model: &RenderModel) {
         self.counters.record_prepare();
+        // Compare each lane once per frame instead of re-scanning the entire
+        // model multiple times for epoch tracking and upload dirty checks.
         let grid_owners_changed = model.tiles != self.prepared_model.tiles;
+        let icons_changed = model.icons != self.prepared_model.icons;
         let modal_owners_changed = model.modal_tiles != self.prepared_model.modal_tiles;
-        // Diff the lanes composited below each completed-scene checkpoint
-        // BEFORE prepare updates `prepared_model`, so the checkpoint caches
-        // are not invalidated by the checkpoint's own animated lanes.
-        if Self::below_lanes_differ(model, &self.prepared_model, false) {
-            self.below_settings_epoch = self.below_settings_epoch.wrapping_add(1);
-        }
-        if Self::below_lanes_differ(model, &self.prepared_model, true) {
-            self.below_menu_epoch = self.below_menu_epoch.wrapping_add(1);
-        }
+        let modal_icons_changed = model.modal_icons != self.prepared_model.modal_icons;
+        let mut below_settings_changed = grid_owners_changed
+            || icons_changed
+            || model.text != self.prepared_model.text
+            || model.controls != self.prepared_model.controls;
+        let mut below_menu_changed =
+            below_settings_changed || modal_owners_changed || modal_icons_changed;
         let modal_clip = modal_clip_from_model(model);
         self.modal_clip_rect = modal_clip.map(|(rect, _)| rect);
         self.modal_clip_radius = modal_clip.map_or(0.0, |(_, radius)| radius);
@@ -341,89 +360,67 @@ impl Renderer {
         // folder panel (Modal) and the menu (ContextMenu) are open, each
         // content pass scissored to its own glass surface rather than sharing
         // one rect (which could clip menu content to the folder bounds).
-        let context_menu_clip = model
+        let context_menu_batch = model
             .glass
             .iter()
-            .find(|batch| batch.layer == GlassLayer::ContextMenu)
-            .and_then(|batch| {
-                batch
-                    .surfaces
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(index, surface)| (surface.z, *index))
-                    .map(|(_, surface)| (surface.rect, surface.radius))
-            });
-        self.context_menu_clip_rect = context_menu_clip.map(|(rect, _)| rect);
-        self.context_menu_clip_radius = context_menu_clip.map_or(0.0, |(_, radius)| radius);
-        let context_menu_blur_radius = model
-            .glass
-            .iter()
-            .find(|batch| batch.layer == GlassLayer::ContextMenu)
-            .and_then(|batch| {
-                batch
-                    .surfaces
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(index, surface)| (surface.z, *index))
-                    .and_then(|(_, surface)| surface.blur_radius)
-            });
-        self.liquid_glass
-            .set_context_menu_blur_radius(context_menu_blur_radius);
-        let context_menu_backdrop_replacement = model
-            .glass
-            .iter()
-            .find(|batch| batch.layer == GlassLayer::ContextMenu)
-            .and_then(|batch| {
-                batch
-                    .surfaces
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(index, surface)| (surface.z, *index))
-                    .map(|(_, surface)| surface.backdrop_replacement)
-            })
-            .unwrap_or(0.0);
-        self.liquid_glass
-            .set_context_menu_backdrop_replacement(context_menu_backdrop_replacement);
-        let settings_panel = model
-            .glass
-            .iter()
-            .find(|batch| batch.layer == GlassLayer::Settings);
-        let settings_panel_blur_radius = settings_panel.and_then(|batch| {
+            .find(|batch| batch.layer == GlassLayer::ContextMenu);
+        let context_menu_top = context_menu_batch.and_then(|batch| {
             batch
                 .surfaces
                 .iter()
                 .enumerate()
                 .max_by_key(|(index, surface)| (surface.z, *index))
-                .and_then(|(_, surface)| surface.blur_radius)
+                .map(|(_, surface)| surface)
         });
-        let settings_panel_backdrop_replacement = settings_panel
-            .and_then(|batch| {
-                batch
-                    .surfaces
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(index, surface)| (surface.z, *index))
-                    .map(|(_, surface)| surface.backdrop_replacement)
-            })
-            .unwrap_or(0.0);
+        self.context_menu_clip_rect = context_menu_top.map(|surface| surface.rect);
+        self.context_menu_clip_radius = context_menu_top.map_or(0.0, |surface| surface.radius);
         self.liquid_glass
-            .set_settings_panel_blur_radius(settings_panel_blur_radius);
-        self.liquid_glass
-            .set_settings_panel_backdrop_replacement(settings_panel_backdrop_replacement);
+            .set_context_menu_blur_radius(context_menu_top.and_then(|surface| surface.blur_radius));
+        self.liquid_glass.set_context_menu_backdrop_replacement(
+            context_menu_top.map_or(0.0, |surface| surface.backdrop_replacement),
+        );
+        let settings_panel = model
+            .glass
+            .iter()
+            .find(|batch| batch.layer == GlassLayer::Settings);
+        let settings_panel_top = settings_panel.and_then(|batch| {
+            batch
+                .surfaces
+                .iter()
+                .enumerate()
+                .max_by_key(|(index, surface)| (surface.z, *index))
+                .map(|(_, surface)| surface)
+        });
+        self.liquid_glass.set_settings_panel_blur_radius(
+            settings_panel_top.and_then(|surface| surface.blur_radius),
+        );
+        self.liquid_glass.set_settings_panel_backdrop_replacement(
+            settings_panel_top.map_or(0.0, |surface| surface.backdrop_replacement),
+        );
         self.liquid_glass
             .set_settings_panel_completed_scene_enabled(
                 settings_panel.is_some_and(|batch| !batch.surfaces.is_empty()),
             );
-        let modal_shapes: Vec<_> = modal_surfaces_from_model(model)
-            .iter()
-            .map(shape_for)
-            .collect();
-        // Settings and folder panels share one GPU shape buffer for the
-        // ordinary modal pass. Resolve its owner once here; uploading every
-        // matching batch would let a later empty batch erase the active one.
-        self.liquid_glass
-            .set_modal_shapes(&self.device, &self.queue, &modal_shapes);
-        let grid_motion_changed = model.tiles != self.prepared_model.tiles;
+
+        let mut modal_glass_changed = false;
+        let mut grid_wiggling_owners: Option<HashMap<&UiId, &TileView>> = None;
+        if self.prepared_model.glass.len() != model.glass.len() {
+            for old in &self.prepared_model.glass {
+                if !model.glass.iter().any(|batch| batch.layer == old.layer) {
+                    match old.layer {
+                        GlassLayer::ContextMenu | GlassLayer::SettingsOverlay => {}
+                        GlassLayer::Settings | GlassLayer::Modal => {
+                            below_menu_changed = true;
+                            modal_glass_changed = true;
+                        }
+                        _ => {
+                            below_settings_changed = true;
+                            below_menu_changed = true;
+                        }
+                    }
+                }
+            }
+        }
         for batch in &model.glass {
             let batch_unchanged = self
                 .prepared_model
@@ -431,31 +428,48 @@ impl Renderer {
                 .iter()
                 .find(|old| old.layer == batch.layer)
                 == Some(batch);
+            if !batch_unchanged {
+                match batch.layer {
+                    GlassLayer::ContextMenu | GlassLayer::SettingsOverlay => {}
+                    GlassLayer::Settings | GlassLayer::Modal => {
+                        below_menu_changed = true;
+                        modal_glass_changed = true;
+                    }
+                    _ => {
+                        below_settings_changed = true;
+                        below_menu_changed = true;
+                    }
+                }
+            }
             let follows_grid_motion = matches!(
                 batch.layer,
                 GlassLayer::GridOverlay | GlassLayer::DragOverlay
             );
-            if batch_unchanged && !(follows_grid_motion && grid_motion_changed) {
+            if batch_unchanged && !(follows_grid_motion && grid_owners_changed) {
                 self.counters.record_dirty_skip();
                 continue;
             }
             match batch.layer {
                 GlassLayer::GridOverlay => {
                     let tiles = model.tiles.as_deref().unwrap_or_default();
+                    let owners =
+                        grid_wiggling_owners.get_or_insert_with(|| wiggling_owner_map(tiles));
                     let shapes: Vec<_> = batch
                         .surfaces
                         .iter()
-                        .map(|surface| grid_overlay_shape(surface, tiles))
+                        .map(|surface| grid_overlay_shape(surface, owners))
                         .collect();
                     self.liquid_glass
                         .set_grid_overlay_shapes(&self.device, &self.queue, &shapes);
                 }
                 GlassLayer::DragOverlay => {
                     let tiles = model.tiles.as_deref().unwrap_or_default();
+                    let owners =
+                        grid_wiggling_owners.get_or_insert_with(|| wiggling_owner_map(tiles));
                     let shapes: Vec<_> = batch
                         .surfaces
                         .iter()
-                        .map(|surface| grid_overlay_shape(surface, tiles))
+                        .map(|surface| grid_overlay_shape(surface, owners))
                         .collect();
                     self.liquid_glass
                         .set_drag_overlay_shapes(&self.device, &self.queue, &shapes);
@@ -478,7 +492,7 @@ impl Renderer {
                         &shapes,
                     );
                 }
-                // Settings and Modal are resolved together above because
+                // Settings and Modal are resolved together below because
                 // they share the same GPU shape buffer.
                 GlassLayer::Modal | GlassLayer::Settings => {}
                 GlassLayer::ContextMenu => {
@@ -510,8 +524,19 @@ impl Renderer {
             self.prepared_model
                 .set_glass_batch(batch.layer, batch.surfaces.clone());
         }
+        if modal_glass_changed {
+            let modal_shapes: Vec<_> = modal_surfaces_from_model(model)
+                .iter()
+                .map(shape_for)
+                .collect();
+            // Settings and folder panels share one GPU shape buffer for the
+            // ordinary modal pass. Resolve its owner once here; uploading every
+            // matching batch would let a later empty batch erase the active one.
+            self.liquid_glass
+                .set_modal_shapes(&self.device, &self.queue, &modal_shapes);
+        }
 
-        if model.tiles != self.prepared_model.tiles {
+        if grid_owners_changed {
             let tiles = model.tiles.as_deref().unwrap_or_default();
             let instances: Vec<_> = tiles
                 .iter()
@@ -533,7 +558,7 @@ impl Renderer {
         } else {
             self.counters.record_dirty_skip();
         }
-        if model.icons != self.prepared_model.icons {
+        if icons_changed {
             let icons = model.icons.as_deref().unwrap_or_default();
             let instances: Vec<_> = icons.iter().filter_map(icon_instance).collect();
             self.dragged_icon_instance_count = instances
@@ -553,7 +578,7 @@ impl Renderer {
         } else {
             self.counters.record_dirty_skip();
         }
-        if model.modal_tiles != self.prepared_model.modal_tiles {
+        if modal_owners_changed {
             let views = model.modal_tiles.as_deref().unwrap_or_default();
             let instances: Vec<_> = views
                 .iter()
@@ -578,7 +603,7 @@ impl Renderer {
                 .modal_tiles
                 .clone_from(&model.modal_tiles);
         }
-        if model.modal_icons != self.prepared_model.modal_icons {
+        if modal_icons_changed {
             let instances: Vec<_> = model
                 .modal_icons
                 .as_deref()
@@ -641,6 +666,20 @@ impl Renderer {
                 .clone_from(&model.context_menu_icons);
         }
 
+        if self.prepared_model.ink.len() != model.ink.len() {
+            for old in &self.prepared_model.ink {
+                if !model.ink.iter().any(|batch| batch.lane == old.lane) {
+                    match old.lane {
+                        InkLane::ContextMenu => {}
+                        InkLane::Settings | InkLane::Modal => below_menu_changed = true,
+                        _ => {
+                            below_settings_changed = true;
+                            below_menu_changed = true;
+                        }
+                    }
+                }
+            }
+        }
         for batch in &model.ink {
             if self
                 .prepared_model
@@ -651,6 +690,14 @@ impl Renderer {
             {
                 self.counters.record_dirty_skip();
                 continue;
+            }
+            match batch.lane {
+                InkLane::ContextMenu => {}
+                InkLane::Settings | InkLane::Modal => below_menu_changed = true,
+                _ => {
+                    below_settings_changed = true;
+                    below_menu_changed = true;
+                }
             }
             let instances: Vec<_> = batch.views.iter().filter_map(ink_instance).collect();
             match batch.lane {
@@ -708,33 +755,63 @@ impl Renderer {
                 .set_ink_batch(batch.lane, batch.views.clone());
         }
 
+        if self.prepared_model.glyphs.len() != model.glyphs.len() {
+            for old in &self.prepared_model.glyphs {
+                if !model.glyphs.iter().any(|batch| batch.lane == old.lane) {
+                    match old.lane {
+                        GlyphLane::ContextMenu | GlyphLane::Overlay => {}
+                        GlyphLane::Settings | GlyphLane::Modal => below_menu_changed = true,
+                        _ => {
+                            below_settings_changed = true;
+                            below_menu_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut modal_wiggling_owners: Option<HashMap<&UiId, &TileView>> = None;
+        let empty_owners: HashMap<&UiId, &TileView> = HashMap::new();
         for batch in &model.glyphs {
-            let (owners, owners_changed) = match batch.lane {
-                GlyphLane::Grid => (
-                    model.tiles.as_deref().unwrap_or_default(),
-                    grid_owners_changed,
-                ),
-                GlyphLane::Modal => (
-                    model.modal_tiles.as_deref().unwrap_or_default(),
-                    modal_owners_changed,
-                ),
-                _ => (&[][..], false),
+            let owners_changed = match batch.lane {
+                GlyphLane::Grid => grid_owners_changed,
+                GlyphLane::Modal => modal_owners_changed,
+                _ => false,
             };
-            if !owners_changed
-                && self
-                    .prepared_model
-                    .glyphs
-                    .iter()
-                    .find(|old| old.lane == batch.lane)
-                    == Some(batch)
-            {
+            let batch_unchanged = self
+                .prepared_model
+                .glyphs
+                .iter()
+                .find(|old| old.lane == batch.lane)
+                == Some(batch);
+            if !batch_unchanged {
+                match batch.lane {
+                    GlyphLane::ContextMenu | GlyphLane::Overlay => {}
+                    GlyphLane::Settings | GlyphLane::Modal => below_menu_changed = true,
+                    _ => {
+                        below_settings_changed = true;
+                        below_menu_changed = true;
+                    }
+                }
+            }
+            if !owners_changed && batch_unchanged {
                 self.counters.record_dirty_skip();
                 continue;
             }
+            let wiggling_owners: &HashMap<&UiId, &TileView> = match batch.lane {
+                GlyphLane::Grid => {
+                    let tiles = model.tiles.as_deref().unwrap_or_default();
+                    grid_wiggling_owners.get_or_insert_with(|| wiggling_owner_map(tiles))
+                }
+                GlyphLane::Modal => {
+                    let tiles = model.modal_tiles.as_deref().unwrap_or_default();
+                    modal_wiggling_owners.get_or_insert_with(|| wiggling_owner_map(tiles))
+                }
+                _ => &empty_owners,
+            };
             let mut quads: Vec<_> = batch
                 .views
                 .iter()
-                .map(|view| glyph_quad_with_owner(view, owners))
+                .map(|view| glyph_quad_with_owner(view, wiggling_owners))
                 .collect();
             // Keep shadows before foreground glyphs within each group. The
             // trailing dragged label shares the existing icon overlay pass,
@@ -804,6 +881,12 @@ impl Renderer {
             self.prepared_model
                 .set_glyph_batch(batch.lane, batch.views.clone());
         }
+        if below_settings_changed {
+            self.below_settings_epoch = self.below_settings_epoch.wrapping_add(1);
+        }
+        if below_menu_changed {
+            self.below_menu_epoch = self.below_menu_epoch.wrapping_add(1);
+        }
     }
 }
 
@@ -824,6 +907,7 @@ fn set_instances<T: bytemuck::Pod>(
     }
 }
 
+#[cfg(test)]
 fn filtered_differs<'a, T: PartialEq + 'a>(
     mut a: impl Iterator<Item = &'a T>,
     mut b: impl Iterator<Item = &'a T>,
@@ -978,7 +1062,9 @@ mod tests {
             z: 0,
         };
 
-        let shape = grid_overlay_shape(&source, &[tile]);
+        let tiles = [tile];
+        let owners = wiggling_owner_map(&tiles);
+        let shape = grid_overlay_shape(&source, &owners);
         assert_eq!(shape.shape_type, 6);
         assert_eq!(shape.motion, [240.0, 60.0, 1.75, 1.0]);
         assert_eq!(shape.tint, [0.0, 0.0, 0.0, -1.0]);
@@ -1007,7 +1093,9 @@ mod tests {
                 ..TileAnim::IDLE
             },
         };
-        let shape = grid_overlay_shape(&source, &[tile]);
+        let tiles = [tile];
+        let owners = wiggling_owner_map(&tiles);
+        let shape = grid_overlay_shape(&source, &owners);
         assert!(shape.is_scrolling());
         assert_eq!(shape.shape_type, 5);
         assert_eq!(shape.motion[2], 1.75);
@@ -1109,8 +1197,9 @@ mod tests {
                 vec![owner.clone(), unrelated.clone()],
                 vec![unrelated, owner.clone()],
             ] {
-                let quad = glyph_quad_with_owner(&view, &owners);
-                let shade = glyph_quad_with_owner(&shadow, &owners);
+                let owner_map = wiggling_owner_map(&owners);
+                let quad = glyph_quad_with_owner(&view, &owner_map);
+                let shade = glyph_quad_with_owner(&shadow, &owner_map);
                 assert_eq!([quad.x, quad.y], [185.0, 200.0]);
                 assert_eq!(quad.clip_radius, [0.0, 200.0, 150.0, 1.0]);
                 assert_eq!(quad.motion, owner.motion.shader_payload());
@@ -1119,7 +1208,9 @@ mod tests {
                 assert_eq!(shade.y - quad.y, 2.0);
             }
             owner.motion = TileAnim::IDLE;
-            let idle = glyph_quad_with_owner(&view, &[owner]);
+            let idle_owners = [owner];
+            let idle_map = wiggling_owner_map(&idle_owners);
+            let idle = glyph_quad_with_owner(&view, &idle_map);
             assert_eq!([idle.x, idle.y], [view.rect.x, view.rect.y]);
             assert_eq!(idle.motion, [0.0; 4]);
         }

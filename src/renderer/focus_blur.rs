@@ -317,10 +317,9 @@ impl FocusBlurRenderer {
 
     /// Run a strong three-level Dual-Kawase blur over the completed lower scene.
     ///
-    /// Each pass stays in its own command encoder — wgpu forbids reading and
-    /// writing the same texture inside one encoder's usage scope — but all six
-    /// encoders are submitted together so the GPU sees one batch instead of
-    /// six submissions with synchronization gaps between them.
+    /// wgpu tracks texture usage scopes per render pass, so all six passes
+    /// share one command encoder and one submission instead of six separate
+    /// encoders and timestamp resolves.
     pub(super) fn blur(
         &self,
         device: &wgpu::Device,
@@ -337,15 +336,14 @@ impl FocusBlurRenderer {
             "focus_blur_upsample_2",
             "focus_blur_upsample_3",
         ];
-        let mut commands = Vec::with_capacity(6);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("focus blur pyramid encoder"),
+        });
         for (i, label) in DOWN_LABELS.into_iter().enumerate() {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("focus blur downsample encoder"),
-            });
-            let profile_scope = profiler.begin(label, &mut encoder);
+            let profile_scope = profiler.begin_pass(label, &mut encoder);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("focus blur downsample pass"),
+                    label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &self.blur_levels[i].1,
                         depth_slice: None,
@@ -356,7 +354,7 @@ impl FocusBlurRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: profile_scope.timestamp_writes(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -365,8 +363,6 @@ impl FocusBlurRenderer {
                 pass.draw(0..3, 0..1);
             }
             profiler.end(&mut encoder, profile_scope);
-            profiler.resolve(&mut encoder);
-            commands.push(encoder.finish());
         }
         for (j, label) in UP_LABELS.into_iter().enumerate() {
             let destination = if j == 2 {
@@ -374,13 +370,10 @@ impl FocusBlurRenderer {
             } else {
                 &self.blur_levels[1 - j].1
             };
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("focus blur upsample encoder"),
-            });
-            let profile_scope = profiler.begin(label, &mut encoder);
+            let profile_scope = profiler.begin_pass(label, &mut encoder);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("focus blur upsample pass"),
+                    label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: destination,
                         depth_slice: None,
@@ -391,7 +384,7 @@ impl FocusBlurRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: profile_scope.timestamp_writes(),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -400,10 +393,9 @@ impl FocusBlurRenderer {
                 pass.draw(0..3, 0..1);
             }
             profiler.end(&mut encoder, profile_scope);
-            profiler.resolve(&mut encoder);
-            commands.push(encoder.finish());
         }
-        queue.submit(commands);
+        profiler.resolve(&mut encoder);
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     pub(super) fn composite(
