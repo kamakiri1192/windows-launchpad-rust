@@ -583,6 +583,7 @@ fn build_chatgpt_prompt_for_locale(info: &AppLaunchInfo, locale: &str) -> String
         store_name = app_store_name(),
         app_info = app_info.trim_end(),
     )
+    .replace("\r\n", "\n")
 }
 
 /// Map the compile-time target into a human-friendly platform label.
