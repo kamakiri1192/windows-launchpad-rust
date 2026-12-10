@@ -190,6 +190,20 @@ impl BottomControl {
         self.close_search();
     }
 
+    /// Immediately reset the control to the resting pill state (used when
+    /// hiding the launcher window so no collapse animation keeps scheduling
+    /// redraws while hidden).
+    pub fn reset_to_idle(&mut self) {
+        self.query.clear();
+        self.caret = 0;
+        self.preedit.clear();
+        self.mode = Mode::Pill;
+        self.expand = 0.0;
+        self.indicator = 0.0;
+        self.indicator_until = None;
+        self.closed_at = None;
+    }
+
     /// Handle one IME/typed character (only meaningful while the field is the
     /// focus). Returns `true` if it consumed the character.
     pub fn handle_char(&mut self, ch: char) -> bool {

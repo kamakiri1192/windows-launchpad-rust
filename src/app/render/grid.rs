@@ -1,6 +1,6 @@
 //! Grid layout / spring / edit animation render adapter methods.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::domain::launcher_item::LauncherItem;
 use crate::grid;
@@ -123,6 +123,7 @@ impl App {
             // more after the registry has been re-synced.
             self.rebuild_icon_instances();
         }
+        self.icon_instances_dirty = false;
     }
 
     fn refresh_grid_glass_lanes(
@@ -207,12 +208,12 @@ impl App {
     /// springs are matched by `AppId`, not position, so a reordered app keeps
     /// its previous cell as the spring value and glides to its new home cell.
     pub(crate) fn update_tile_springs(&mut self, visible_ids: &[LauncherItem], viewport_w: f32) {
-        let mut old = std::mem::take(&mut self.tile_springs);
+        let mut old: HashMap<LauncherItem, scroll::Spring2> =
+            std::mem::take(&mut self.tile_springs).into_iter().collect();
         self.tile_springs.reserve(visible_ids.len());
         for (i, id) in visible_ids.iter().enumerate() {
             let (x, y) = self.layout.tile_position(viewport_w, i);
-            if let Some(pos) = old.iter().position(|(spring_id, _)| spring_id == id) {
-                let (_, mut spring) = old.swap_remove(pos);
+            if let Some(mut spring) = old.remove(id) {
                 spring.glide_to(x, y);
                 self.tile_springs.push((id.clone(), spring));
             } else {
@@ -230,12 +231,28 @@ impl App {
         visible_ids: &[LauncherItem],
         instances: &mut [TileView],
     ) {
-        for (id, inst) in visible_ids.iter().zip(instances.iter_mut()) {
-            if let Some((_, spring)) = self
-                .tile_springs
-                .iter()
-                .find(|(spring_id, _)| spring_id == id)
-            {
+        let mut fallback_map: Option<HashMap<&LauncherItem, &scroll::Spring2>> = None;
+        for (index, (id, inst)) in visible_ids.iter().zip(instances.iter_mut()).enumerate() {
+            let spring = if let Some((spring_id, spring)) = self.tile_springs.get(index) {
+                if spring_id == id {
+                    Some(spring)
+                } else {
+                    fallback_map
+                        .get_or_insert_with(|| {
+                            self.tile_springs.iter().map(|(sid, s)| (sid, s)).collect()
+                        })
+                        .get(id)
+                        .copied()
+                }
+            } else {
+                fallback_map
+                    .get_or_insert_with(|| {
+                        self.tile_springs.iter().map(|(sid, s)| (sid, s)).collect()
+                    })
+                    .get(id)
+                    .copied()
+            };
+            if let Some(spring) = spring {
                 inst.rect.x = spring.x.value;
                 inst.rect.y = spring.y.value;
             }
@@ -359,29 +376,53 @@ impl App {
         viewport_w: f32,
         instances: &mut [IconView],
     ) {
+        let mut fallback_map: Option<HashMap<&LauncherItem, &scroll::Spring2>> = None;
+        let mut offsets: HashMap<String, (f32, f32)> = HashMap::new();
         for (index, item) in visible_items.iter().enumerate() {
-            let Some((_, spring)) = self
-                .tile_springs
-                .iter()
-                .find(|(spring_item, _)| spring_item == item)
-            else {
+            let spring = if let Some((spring_item, spring)) = self.tile_springs.get(index) {
+                if spring_item == item {
+                    Some(spring)
+                } else {
+                    fallback_map
+                        .get_or_insert_with(|| {
+                            self.tile_springs.iter().map(|(sid, s)| (sid, s)).collect()
+                        })
+                        .get(item)
+                        .copied()
+                }
+            } else {
+                fallback_map
+                    .get_or_insert_with(|| {
+                        self.tile_springs.iter().map(|(sid, s)| (sid, s)).collect()
+                    })
+                    .get(item)
+                    .copied()
+            };
+            let Some(spring) = spring else {
                 continue;
             };
             let (target_x, target_y) = self.layout.tile_position(viewport_w, index);
             let dx = spring.x.value - target_x;
             let dy = spring.y.value - target_y;
-            let key = item.stable_key();
-            let item_id = UiId::launcher_item(&key);
-            let preview_prefix = format!("launcher-preview:{key}:");
-            for instance in instances.iter_mut().filter(|instance| {
-                instance.id == item_id || instance.id.as_str().starts_with(&preview_prefix)
-            }) {
-                instance.rect.x += dx;
-                instance.rect.y += dy;
-                if let Some(pivot) = instance.motion_pivot.as_mut() {
-                    pivot.x += dx;
-                    pivot.y += dy;
-                }
+            if dx != 0.0 || dy != 0.0 {
+                offsets.insert(item.stable_key(), (dx, dy));
+            }
+        }
+        if offsets.is_empty() {
+            return;
+        }
+        for instance in instances.iter_mut() {
+            let Some(key) = icon_owner_key(&instance.id) else {
+                continue;
+            };
+            let Some(&(dx, dy)) = offsets.get(key) else {
+                continue;
+            };
+            instance.rect.x += dx;
+            instance.rect.y += dy;
+            if let Some(pivot) = instance.motion_pivot.as_mut() {
+                pivot.x += dx;
+                pivot.y += dy;
             }
         }
     }
@@ -461,7 +502,19 @@ impl App {
         self.lift_dragged_instances(&mut tile_instances, &mut icon_instances);
         self.render_model.tiles = Some(tile_instances);
         self.render_model.icons = Some(icon_instances);
+        self.icon_instances_dirty = false;
     }
+}
+
+fn icon_owner_key(id: &UiId) -> Option<&str> {
+    let raw = id.as_str();
+    if let Some(key) = raw.strip_prefix("launcher-item:") {
+        return Some(key);
+    }
+    if let Some(rest) = raw.strip_prefix("launcher-preview:") {
+        return rest.rsplit_once(':').map(|(key, _slot)| key);
+    }
+    None
 }
 
 fn folder_item_id(item: &LauncherItem) -> Option<UiId> {
@@ -484,11 +537,12 @@ fn upsert_glass_surface(surfaces: &mut Vec<GlassSurface>, surface: GlassSurface)
 }
 
 fn align_glass_to_tiles(surfaces: &mut [GlassSurface], tiles: &[TileView]) {
+    let tile_by_id: HashMap<&UiId, &TileView> = tiles.iter().map(|tile| (&tile.id, tile)).collect();
     for surface in surfaces
         .iter_mut()
         .filter(|surface| surface.behavior == GlassBehavior::Scrolling)
     {
-        let Some(tile) = tiles.iter().find(|tile| tile.id == surface.id) else {
+        let Some(tile) = tile_by_id.get(&surface.id) else {
             continue;
         };
         let center = tile.rect.center();
@@ -551,30 +605,41 @@ fn grid_glyph_views(
     quads: &[crate::renderer::text_engine::GlyphQuad],
     owners: &[TileView],
 ) -> Vec<GlyphView> {
+    let mut owner_by_center: HashMap<(u32, u32), &UiId> = HashMap::with_capacity(owners.len());
+    for tile in owners {
+        let center = tile.rect.center();
+        owner_by_center
+            .entry((center.x.to_bits(), center.y.to_bits()))
+            .or_insert(&tile.id);
+    }
+    let fallback_id = UiId::backdrop("grid-label");
     quads
         .iter()
-        .map(|quad| GlyphView {
-            presentation_pivot: (quad.clip_radius[3] > 0.5).then(|| {
-                crate::ui_model::geometry::Point::new(quad.clip_radius[1], quad.clip_radius[2])
-            }),
-            id: owners
-                .iter()
-                .find(|tile| {
-                    let center = tile.rect.center();
-                    quad.clip_radius[3] > 0.5
-                        && [center.x, center.y] == [quad.clip_radius[1], quad.clip_radius[2]]
-                })
-                .map_or_else(|| UiId::backdrop("grid-label"), |tile| tile.id.clone()),
-            rect: Rect::new(quad.x, quad.y, quad.w, quad.h),
-            uv: UvRect {
-                u0: quad.u0,
-                v0: quad.v0,
-                u1: quad.u1,
-                v1: quad.v1,
-            },
-            color: Color::rgba(quad.color[0], quad.color[1], quad.color[2], quad.color[3]),
-            z: 0,
-            clip: None,
+        .map(|quad| {
+            let has_pivot = quad.clip_radius[3] > 0.5;
+            let id = if has_pivot {
+                owner_by_center
+                    .get(&(quad.clip_radius[1].to_bits(), quad.clip_radius[2].to_bits()))
+                    .map_or_else(|| fallback_id.clone(), |tile_id| (*tile_id).clone())
+            } else {
+                fallback_id.clone()
+            };
+            GlyphView {
+                presentation_pivot: has_pivot.then(|| {
+                    crate::ui_model::geometry::Point::new(quad.clip_radius[1], quad.clip_radius[2])
+                }),
+                id,
+                rect: Rect::new(quad.x, quad.y, quad.w, quad.h),
+                uv: UvRect {
+                    u0: quad.u0,
+                    v0: quad.v0,
+                    u1: quad.u1,
+                    v1: quad.v1,
+                },
+                color: Color::rgba(quad.color[0], quad.color[1], quad.color[2], quad.color[3]),
+                z: 0,
+                clip: None,
+            }
         })
         .collect()
 }

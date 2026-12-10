@@ -488,6 +488,503 @@ mod tests {
         });
     }
 
+    #[test]
+    fn base_regional_geometry_culling_matches_full_redraw_on_gpu() {
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            let (width, height) = (640, 420);
+            let mut renderer = LiquidGlassRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                width,
+                height,
+                &GridLayout::default(),
+                Box::new(super::super::super::capture::FallbackCapture::new(
+                    "base-regional-test",
+                )),
+            );
+            renderer.params.auto_darkness_enabled = false;
+            renderer.params.blur_radius = 0.0;
+            renderer.has_captured_backdrop = true;
+            let output = target(&device, width, height);
+            let view = output.create_view(&Default::default());
+            let mut profiler = crate::renderer::gpu_profile::GpuProfilerState::new(&device);
+
+            let frame = GlassShape::fixed_rounded_rect([320.0, 210.0], [500.0, 320.0], 36.0);
+            let mut shapes = vec![frame];
+            for i in 0..30 {
+                let col = i % 10;
+                let row = i / 10;
+                let mut halo = GlassShape::rounded_rect(
+                    [75.0 + col as f32 * 96.0, 105.0 + row as f32 * 105.0],
+                    [92.0, 92.0],
+                    24.0,
+                );
+                if i % 7 == 0 {
+                    halo = halo.with_tint(Some([0.9, 0.3, 0.2, 0.25]));
+                }
+                shapes.push(halo);
+            }
+            renderer.set_base_shapes(&device, &queue, &shapes);
+
+            let mut draw = |r: &mut LiquidGlassRenderer, scroll| {
+                fill(&queue, &output, [0; 4]);
+                let mut encoder = device.create_command_encoder(&Default::default());
+                r.render(
+                    &device,
+                    &queue,
+                    &mut profiler,
+                    &mut encoder,
+                    &view,
+                    scroll,
+                    true,
+                );
+                queue.submit([encoder.finish()]);
+                pixels(&device, &queue, &output)
+            };
+
+            for (step, scroll) in [0.0, -48.5, -180.25, -420.0].into_iter().enumerate() {
+                renderer.params.blend = [16.0, 32.0, 64.0, 0.0][step];
+                renderer.params.thickness = 4.0 + step as f32;
+                for progress in [1.0, 0.5, 1.0] {
+                    renderer.params.presentation[0] = progress;
+                    renderer.last_geometry_key = None;
+                    let optimized = draw(&mut renderer, scroll);
+
+                    renderer.force_full_grid_redraw = true;
+                    renderer.last_geometry_key = None;
+                    let reference = draw(&mut renderer, scroll);
+                    renderer.force_full_grid_redraw = false;
+
+                    let delta = optimized
+                        .iter()
+                        .zip(&reference)
+                        .map(|(&a, &b)| a.abs_diff(b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        delta <= 1,
+                        "base regional culling mismatch at scroll={scroll} blend={} progress={progress}: max delta {delta}",
+                        renderer.params.blend
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn scissored_modal_menu_controls_and_single_encoder_blur_match_full_redraw_on_gpu() {
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+            let (width, height) = (320, 240);
+            let mut renderer = LiquidGlassRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                width,
+                height,
+                &GridLayout::default(),
+                Box::new(super::super::super::capture::FallbackCapture::new(
+                    "round2-gpu-test",
+                )),
+            );
+            renderer.params.auto_darkness_enabled = false;
+            renderer.params.blur_radius = 16.0;
+            renderer.params.blend = 18.0;
+            renderer.has_captured_backdrop = true;
+            let output = target(&device, width, height);
+            let view = output.create_view(&Default::default());
+            let mut profiler = crate::renderer::gpu_profile::GpuProfilerState::new(&device);
+
+            // Populate grid overlay first so we can verify `render_settings_panel`
+            // no longer invalidates `grid_geometry_uniforms`.
+            let grid_shapes = vec![
+                GlassShape::clip_rounded_rect([160.0, 120.0], [280.0, 200.0], 16.0),
+                GlassShape::rounded_rect([100.0, 100.0], [56.0, 56.0], 14.0),
+            ];
+            renderer.set_grid_overlay_shapes(&device, &queue, &grid_shapes);
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render(&device, &queue, &mut profiler, &mut enc, &view, 0.0, true);
+            renderer.render_grid_overlay(&device, &queue, &mut enc, &view, 0.0, 0.0);
+            queue.submit([enc.finish()]);
+            assert!(renderer.grid_geometry_uniforms.is_some());
+
+            // 1. Settings panel (completed-scene single-encoder blur + dedicated modal geometry cache + scissor)
+            let modal_shapes = vec![GlassShape::control_rounded_rect(
+                [160.0, 120.0],
+                [160.0, 140.0],
+                22.0,
+            )];
+            renderer.set_modal_shapes(&device, &queue, &modal_shapes);
+            renderer.set_settings_panel_completed_scene_enabled(true);
+            renderer.set_settings_panel_backdrop_replacement(1.0);
+            renderer.set_settings_panel_blur_radius(Some(20.0));
+
+            let mut run_settings = |r: &mut LiquidGlassRenderer, force_full: bool| {
+                r.force_full_grid_redraw = force_full;
+                fill(&queue, &output, [28, 86, 164, 255]);
+                r.prepare_settings_panel_scene_blur(&device, &queue, &mut profiler, &output);
+                let mut enc = device.create_command_encoder(&Default::default());
+                r.render_settings_panel(&queue, &mut enc, &view);
+                queue.submit([enc.finish()]);
+                pixels(&device, &queue, &output)
+            };
+            let modal_opt_first = run_settings(&mut renderer, false);
+            assert!(
+                renderer.grid_geometry_uniforms.is_some(),
+                "dedicated modal geometry must not invalidate grid_geometry_uniforms"
+            );
+            assert_eq!(renderer.modal_geometry_passes, 1);
+            let modal_opt_cached = run_settings(&mut renderer, false);
+            assert_eq!(
+                renderer.modal_geometry_passes, 1,
+                "steady modal frame must reuse cached modal geometry"
+            );
+            assert_eq!(modal_opt_first, modal_opt_cached);
+            let modal_ref = run_settings(&mut renderer, true);
+            renderer.force_full_grid_redraw = false;
+            let modal_delta = modal_opt_first
+                .iter()
+                .zip(&modal_ref)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                modal_delta <= 1,
+                "settings panel scissored/cached mismatch: max delta {modal_delta}"
+            );
+
+            // 2. Settings control thumb lens (ROI copy + scissored geometry & final pass)
+            let thumb_shapes = vec![GlassShape::control_rounded_rect(
+                [190.0, 125.0],
+                [46.0, 28.0],
+                14.0,
+            )];
+            renderer.set_settings_control_shapes(&device, &queue, &thumb_shapes);
+            let run_thumb = |r: &mut LiquidGlassRenderer, force_full: bool| {
+                r.force_full_grid_redraw = force_full;
+                fill(&queue, &output, [48, 200, 96, 255]);
+                let mut enc = device.create_command_encoder(&Default::default());
+                r.prepare_settings_control_scene(&mut enc, &output);
+                r.render_settings_controls(&queue, &mut enc, &view);
+                queue.submit([enc.finish()]);
+                pixels(&device, &queue, &output)
+            };
+            let thumb_opt = run_thumb(&mut renderer, false);
+            let thumb_ref = run_thumb(&mut renderer, true);
+            renderer.force_full_grid_redraw = false;
+            let thumb_delta = thumb_opt
+                .iter()
+                .zip(&thumb_ref)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                thumb_delta <= 1,
+                "settings control ROI/scissored mismatch: max delta {thumb_delta}"
+            );
+
+            // 3. Context menu (single-encoder completed-scene blur + scissored geometry & final pass)
+            let menu_shapes = vec![GlassShape::control_rounded_rect(
+                [220.0, 140.0],
+                [96.0, 88.0],
+                14.0,
+            )];
+            renderer.set_context_menu_shapes(&device, &queue, &menu_shapes);
+            renderer.set_context_menu_backdrop_replacement(1.0);
+            renderer.set_context_menu_blur_radius(Some(24.0));
+            let mut run_menu = |r: &mut LiquidGlassRenderer, force_full: bool| {
+                r.force_full_grid_redraw = force_full;
+                fill(&queue, &output, [90, 52, 130, 255]);
+                r.prepare_context_menu_scene_blur(&device, &queue, &mut profiler, &output);
+                let mut enc = device.create_command_encoder(&Default::default());
+                r.render_context_menu_glass(&queue, &mut enc, &view);
+                queue.submit([enc.finish()]);
+                pixels(&device, &queue, &output)
+            };
+            let menu_opt = run_menu(&mut renderer, false);
+            let menu_ref = run_menu(&mut renderer, true);
+            renderer.force_full_grid_redraw = false;
+            let menu_delta = menu_opt
+                .iter()
+                .zip(&menu_ref)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                menu_delta <= 1,
+                "context menu scissored mismatch: max delta {menu_delta}"
+            );
+        });
+    }
+
+    /// Zero-window headless Metal GPU benchmark for Round 2 local lanes:
+    /// settings panel + settings toggle lens + context menu (unscissored vs scissored/cached).
+    #[test]
+    #[ignore = "explicit headless release GPU benchmark"]
+    fn benchmark_modal_settings_context_menu_gpu() {
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .unwrap();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .unwrap();
+
+            for (label, width, height) in [
+                ("Retina-2560x1602", 2560u32, 1602u32),
+                ("4K-3840x2160", 3840u32, 2160u32),
+            ] {
+                let mut renderer = LiquidGlassRenderer::new(
+                    &device,
+                    &queue,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    width,
+                    height,
+                    &GridLayout::default(),
+                    Box::new(super::super::super::capture::FallbackCapture::new(
+                        "round2-bench",
+                    )),
+                );
+                renderer.params.auto_darkness_enabled = false;
+                renderer.params.blur_radius = 16.0;
+                renderer.has_captured_backdrop = true;
+                renderer.set_modal_shapes(
+                    &device,
+                    &queue,
+                    &[GlassShape::control_rounded_rect(
+                        [width as f32 * 0.5, height as f32 * 0.5],
+                        [960.0, 880.0],
+                        44.0,
+                    )],
+                );
+                renderer.set_settings_panel_completed_scene_enabled(true);
+                renderer.set_settings_panel_backdrop_replacement(1.0);
+                renderer.set_settings_panel_blur_radius(Some(22.0));
+                renderer.set_settings_control_shapes(
+                    &device,
+                    &queue,
+                    &[GlassShape::control_rounded_rect(
+                        [width as f32 * 0.5 + 220.0, height as f32 * 0.5],
+                        [84.0, 52.0],
+                        26.0,
+                    )],
+                );
+                renderer.set_context_menu_shapes(
+                    &device,
+                    &queue,
+                    &[GlassShape::control_rounded_rect(
+                        [width as f32 * 0.65, height as f32 * 0.45],
+                        [320.0, 380.0],
+                        28.0,
+                    )],
+                );
+                renderer.set_context_menu_backdrop_replacement(1.0);
+                renderer.set_context_menu_blur_radius(Some(22.0));
+
+                let output = target(&device, width, height);
+                let view = output.create_view(&Default::default());
+                let mut profiler = crate::renderer::gpu_profile::GpuProfilerState::new(&device);
+                // Seed completed-scene blur once so we isolate the modal/lens/menu draw passes.
+                renderer.prepare_settings_panel_scene_blur(&device, &queue, &mut profiler, &output);
+
+                for (variant, force_full) in [
+                    ("unscissored-uncached(before-ref)", true),
+                    ("scissored-cached-roi(after)", false),
+                ] {
+                    renderer.force_full_grid_redraw = force_full;
+                    let mut samples = Vec::with_capacity(60);
+                    for frame_idx in 0..70 {
+                        let t0 = std::time::Instant::now();
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        renderer.render_settings_panel(&queue, &mut encoder, &view);
+                        renderer.prepare_settings_control_scene(&mut encoder, &output);
+                        renderer.render_settings_controls(&queue, &mut encoder, &view);
+                        renderer.render_context_menu_glass(&queue, &mut encoder, &view);
+                        let sub = queue.submit([encoder.finish()]);
+                        let _ = device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(sub),
+                            timeout: None,
+                        });
+                        if frame_idx >= 10 {
+                            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    let n = samples.len();
+                    eprintln!(
+                        "{label} settings+lens+menu {variant}: sync_p50={:.3}ms sync_p95={:.3}ms max={:.3}ms",
+                        samples[n / 2],
+                        samples[(n * 95) / 100],
+                        samples[n - 1],
+                    );
+                }
+            }
+        });
+    }
+
+    /// Zero-window headless Metal GPU benchmark for scrolling (`base_liquid_glass`
+    /// + `folder_grid_glass`) and edit-mode wiggle (regional BindGroup caching).
+    #[test]
+    #[ignore = "explicit headless release GPU benchmark"]
+    fn benchmark_base_and_grid_scroll_edit_gpu() {
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .unwrap();
+            eprintln!("headless glass benchmark adapter: {:?}", adapter.get_info());
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default())
+                .await
+                .unwrap();
+
+            for (label, width, height, scale) in [
+                ("Retina-2560x1602", 2560u32, 1602u32, 2.0f32),
+                ("4K-3840x2160", 3840u32, 2160u32, 2.0f32),
+            ] {
+                let layout = GridLayout::for_app_count(105)
+                    .with_scale_factor(scale)
+                    .centered(width as f32);
+                let mut renderer = LiquidGlassRenderer::new(
+                    &device,
+                    &queue,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    width,
+                    height,
+                    &layout,
+                    Box::new(super::super::super::capture::FallbackCapture::new(
+                        "headless-bench",
+                    )),
+                );
+                renderer.params.auto_darkness_enabled = false;
+                renderer.params.blur_radius = 0.0;
+                renderer.has_captured_backdrop = true;
+
+                let (fcx, fcy, fw, fh) = layout.frame_panel_rect(width as f32);
+                let frame = GlassShape::fixed_rounded_rect(
+                    [fcx, fcy],
+                    [fw, fh],
+                    layout.scaled(crate::layout::grid::FRAME_CORNER_RADIUS),
+                );
+                let mut base_shapes = vec![frame];
+                let mut folder_shapes = vec![GlassShape::clip_rounded_rect(
+                    [fcx, fcy],
+                    [fw, fh],
+                    layout.scaled(crate::layout::grid::FRAME_CORNER_RADIUS),
+                )];
+                let halo = layout.tile_size + layout.scaled(18.0);
+                for index in 0..105 {
+                    let (x, y) = layout.tile_position(width as f32, index);
+                    let cx = x + layout.tile_size * 0.5;
+                    let cy = y + layout.tile_size * 0.5;
+                    if index < 33 {
+                        folder_shapes.push(GlassShape::animated_scrolling_rounded_rect(
+                            [cx, cy],
+                            [layout.tile_size, layout.tile_size],
+                            layout.scaled(19.0),
+                            index as f32 * 0.19,
+                        ));
+                    } else {
+                        base_shapes.push(GlassShape::rounded_rect(
+                            [cx, cy],
+                            [halo, halo],
+                            layout.scaled(28.0),
+                        ));
+                    }
+                }
+                renderer.set_base_shapes(&device, &queue, &base_shapes);
+                renderer.set_grid_overlay_shapes(&device, &queue, &folder_shapes);
+
+                let output = target(&device, width, height);
+                let view = output.create_view(&Default::default());
+                let mut profiler = crate::renderer::gpu_profile::GpuProfilerState::new(&device);
+                let page_w = layout.page_width(width as f32);
+
+                for (mode_name, is_edit) in [("scroll", false), ("edit-wiggle", true)] {
+                    for (variant, force_full) in [
+                        ("full-redraw(before-ref)", true),
+                        ("regional-cached(after)", false),
+                    ] {
+                        renderer.force_full_grid_redraw = force_full;
+                        let mut cpu_ms = Vec::with_capacity(60);
+                        let mut gpu_ms = Vec::with_capacity(60);
+                        for frame_idx in 0..70 {
+                            let scroll = if is_edit {
+                                0.0
+                            } else {
+                                let phase = frame_idx as f32 * std::f32::consts::TAU / 60.0;
+                                -page_w * 0.5 * (1.0 - phase.cos())
+                            };
+                            let time = if is_edit {
+                                frame_idx as f32 / 60.0
+                            } else {
+                                0.0
+                            };
+                            if !is_edit {
+                                renderer.last_geometry_key = None;
+                            }
+                            let t0 = std::time::Instant::now();
+                            let mut encoder = device.create_command_encoder(&Default::default());
+                            renderer.render(
+                                &device,
+                                &queue,
+                                &mut profiler,
+                                &mut encoder,
+                                &view,
+                                scroll,
+                                true,
+                            );
+                            renderer.render_grid_overlay(
+                                &device,
+                                &queue,
+                                &mut encoder,
+                                &view,
+                                scroll,
+                                time,
+                            );
+                            let sub = queue.submit([encoder.finish()]);
+                            let enc = t0.elapsed().as_secs_f64() * 1000.0;
+                            let _ = device.poll(wgpu::PollType::Wait {
+                                submission_index: Some(sub),
+                                timeout: None,
+                            });
+                            let total = t0.elapsed().as_secs_f64() * 1000.0;
+                            if frame_idx >= 10 {
+                                cpu_ms.push(enc);
+                                gpu_ms.push(total);
+                            }
+                        }
+                        cpu_ms.sort_by(f64::total_cmp);
+                        gpu_ms.sort_by(f64::total_cmp);
+                        let n = cpu_ms.len();
+                        let p50_cpu = cpu_ms[n / 2];
+                        let p95_cpu = cpu_ms[(n * 95) / 100];
+                        let p50_gpu = gpu_ms[n / 2];
+                        let p95_gpu = gpu_ms[(n * 95) / 100];
+                        let max_gpu = gpu_ms[n - 1];
+                        eprintln!(
+                            "{label} {mode_name} {variant}: encode_p50={p50_cpu:.3}ms encode_p95={p95_cpu:.3}ms sync_total_p50={p50_gpu:.3}ms sync_total_p95={p95_gpu:.3}ms max={max_gpu:.3}ms"
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     /// Readback-free, synchronized microbenchmark. This is NOT window FPS:
     /// it isolates the shared capsule/gear checkpoint and draw on either OS.
     #[test]

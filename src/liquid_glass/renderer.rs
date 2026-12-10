@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Arc,
@@ -235,6 +236,34 @@ fn avg_ms(total: Duration, count: u32) -> f32 {
     }
 }
 
+type RegionalSlice = ((u32, u32, u32, u32), u64, u64);
+
+/// Reusable per-lane scratch buffers and cached regional `(offset, size)` bind
+/// groups for scissored Liquid Glass geometry passes. Eliminates per-frame
+/// `device.create_bind_group` churn and temporary Vec allocations during
+/// scrolling and edit-mode wiggle.
+#[derive(Default)]
+struct RegionalGeometryCache {
+    packed: Vec<GlassShape>,
+    slices: Vec<RegionalSlice>,
+    shape_scratch: Vec<GlassShape>,
+    bind_groups: HashMap<(u64, u64), wgpu::BindGroup>,
+}
+
+impl RegionalGeometryCache {
+    const MAX_CACHED_BIND_GROUPS: usize = 256;
+
+    fn clear_bind_groups(&mut self) {
+        self.bind_groups.clear();
+    }
+
+    fn trim_bind_groups_if_needed(&mut self) {
+        if self.bind_groups.len() > Self::MAX_CACHED_BIND_GROUPS {
+            self.bind_groups.clear();
+        }
+    }
+}
+
 pub struct LiquidGlassRenderer {
     params: LiquidGlassParams,
     debug: DebugOptions,
@@ -255,9 +284,13 @@ pub struct LiquidGlassRenderer {
     shape_buffer: wgpu::Buffer,
     shape_count: u32,
     shape_capacity: usize,
+    base_regional_shape_buffer: wgpu::Buffer,
+    base_regional_shape_capacity: usize,
+    base_regional_cache: RegionalGeometryCache,
     grid_overlay_shape_buffer: wgpu::Buffer,
     grid_overlay_shape_count: u32,
     grid_overlay_shape_capacity: usize,
+    grid_regional_cache: RegionalGeometryCache,
     grid_overlay_shapes: Vec<GlassShape>,
     active_grid_shapes: Vec<GlassShape>,
     grid_shape_scratch: Vec<GlassShape>,
@@ -313,6 +346,16 @@ pub struct LiquidGlassRenderer {
     settings_panel_shape_capacity: usize,
     settings_panel_shape_buffer: wgpu::Buffer,
     settings_panel_geometry_bind_group: wgpu::BindGroup,
+    /// Dedicated geometry/tint textures for the modal (settings/folder) lane so
+    /// an open modal never overwrites `overlay_geometry_view` and forces
+    /// `render_grid_overlay` to re-run its SDF pass every frame.
+    modal_geometry_texture: wgpu::Texture,
+    modal_geometry_view: wgpu::TextureView,
+    modal_tint_texture: wgpu::Texture,
+    modal_tint_view: wgpu::TextureView,
+    modal_geometry_key: Option<[f32; 8]>,
+    #[cfg(test)]
+    modal_geometry_passes: u64,
     context_menu_shapes: Vec<GlassShape>,
     context_menu_shape_count: u32,
     context_menu_shape_capacity: usize,
@@ -712,6 +755,12 @@ impl LiquidGlassRenderer {
         let shape_buffer = create_shape_buffer(device, &shapes);
         let shape_count = shapes.len() as u32;
         let shape_capacity = shapes.len().max(1);
+        let base_regional_shape_capacity = 1;
+        let base_regional_shape_buffer = create_shape_buffer_with_capacity(
+            device,
+            base_regional_shape_capacity,
+            "liquid glass base regional shape buffer",
+        );
         let grid_overlay_shape_capacity = 1;
         let grid_overlay_shape_buffer = create_shape_buffer_with_capacity(
             device,
@@ -769,6 +818,10 @@ impl LiquidGlassRenderer {
             height,
             "liquid glass settings control tint texture",
         );
+        let (modal_geometry_texture, modal_geometry_view) =
+            create_geometry_texture(device, width, height);
+        let (modal_tint_texture, modal_tint_view) =
+            create_tint_texture(device, width, height, "liquid glass modal tint texture");
         let (backdrop_texture, backdrop_view) = create_backdrop_texture(device, width, height);
         // Final blur output is full-res: the final shader samples it without
         // any resolution-mismatch stretch.
@@ -1008,8 +1061,8 @@ impl LiquidGlassRenderer {
             &settings_panel_uniform_buffer,
             &backdrop_view,
             &sampler,
-            &overlay_geometry_view,
-            &overlay_tint_view,
+            &modal_geometry_view,
+            &modal_tint_view,
             &blur_view,
             &auto_darkness_state_buffer,
             &auto_darkness_uniform_buffer,
@@ -1020,8 +1073,8 @@ impl LiquidGlassRenderer {
             &settings_panel_uniform_buffer,
             &context_menu_source_view,
             &sampler,
-            &overlay_geometry_view,
-            &overlay_tint_view,
+            &modal_geometry_view,
+            &modal_tint_view,
             &context_menu_blur_view,
             &auto_darkness_state_buffer,
             &auto_darkness_uniform_buffer,
@@ -1340,9 +1393,13 @@ impl LiquidGlassRenderer {
             shape_buffer,
             shape_count,
             shape_capacity,
+            base_regional_shape_buffer,
+            base_regional_shape_capacity,
+            base_regional_cache: RegionalGeometryCache::default(),
             grid_overlay_shape_buffer,
             grid_overlay_shape_count: 0,
             grid_overlay_shape_capacity,
+            grid_regional_cache: RegionalGeometryCache::default(),
             grid_overlay_shapes: Vec::new(),
             active_grid_shapes: Vec::new(),
             grid_shape_scratch: Vec::new(),
@@ -1394,6 +1451,13 @@ impl LiquidGlassRenderer {
             settings_panel_shape_capacity: 1,
             settings_panel_shape_buffer,
             settings_panel_geometry_bind_group,
+            modal_geometry_texture,
+            modal_geometry_view,
+            modal_tint_texture,
+            modal_tint_view,
+            modal_geometry_key: None,
+            #[cfg(test)]
+            modal_geometry_passes: 0,
             context_menu_shapes: Vec::new(),
             context_menu_shape_count: 0,
             context_menu_shape_capacity: 1,
@@ -1514,6 +1578,10 @@ impl LiquidGlassRenderer {
             height,
             "liquid glass settings control tint texture",
         );
+        let (modal_geometry_texture, modal_geometry_view) =
+            create_geometry_texture(device, width, height);
+        let (modal_tint_texture, modal_tint_view) =
+            create_tint_texture(device, width, height, "liquid glass modal tint texture");
         let (backdrop_texture, backdrop_view) = create_backdrop_texture(device, width, height);
         let (blur_texture, blur_view) =
             create_blur_texture_raw(device, width, height, 0, "blur texture");
@@ -1552,6 +1620,11 @@ impl LiquidGlassRenderer {
         self.settings_control_geometry_view = settings_control_geometry_view;
         self.settings_control_tint_texture = settings_control_tint_texture;
         self.settings_control_tint_view = settings_control_tint_view;
+        self.modal_geometry_texture = modal_geometry_texture;
+        self.modal_geometry_view = modal_geometry_view;
+        self.modal_tint_texture = modal_tint_texture;
+        self.modal_tint_view = modal_tint_view;
+        self.modal_geometry_key = None;
         (
             self.settings_control_scene_texture,
             self.settings_control_scene_view,
@@ -1908,8 +1981,8 @@ impl LiquidGlassRenderer {
             &self.settings_panel_uniform_buffer,
             backdrop_view,
             &self.sampler,
-            &self.overlay_geometry_view,
-            &self.overlay_tint_view,
+            &self.modal_geometry_view,
+            &self.modal_tint_view,
             &self.blur_view,
             &self.auto_darkness_state_buffer,
             &self.auto_darkness_uniform_buffer,
@@ -1920,8 +1993,8 @@ impl LiquidGlassRenderer {
             &self.settings_panel_uniform_buffer,
             &self.context_menu_source_view,
             &self.sampler,
-            &self.overlay_geometry_view,
-            &self.overlay_tint_view,
+            &self.modal_geometry_view,
+            &self.modal_tint_view,
             &self.context_menu_blur_view,
             &self.auto_darkness_state_buffer,
             &self.auto_darkness_uniform_buffer,
@@ -2254,6 +2327,7 @@ impl LiquidGlassRenderer {
                 self.grid_overlay_shape_capacity,
                 "liquid glass grid overlay shape buffer",
             );
+            self.grid_regional_cache.clear_bind_groups();
         }
         if !self.grid_overlay_shapes.is_empty() {
             queue.write_buffer(
@@ -2399,6 +2473,7 @@ impl LiquidGlassRenderer {
         self.settings_panel_shapes.clear();
         self.settings_panel_shapes.extend_from_slice(shapes);
         self.settings_panel_shape_count = self.settings_panel_shapes.len() as u32;
+        self.modal_geometry_key = None;
         if self.settings_panel_shapes.len() > self.settings_panel_shape_capacity {
             self.settings_panel_shape_capacity = next_shape_capacity(
                 self.settings_panel_shape_capacity,

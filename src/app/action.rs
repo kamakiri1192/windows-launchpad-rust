@@ -1038,6 +1038,12 @@ impl App {
             return;
         }
         self.tick_qa(now);
+        // Never tick input timers or schedule redraws while the resident
+        // window is hidden (outside headless QA), preventing hidden spin loops
+        // and profiler drift after dismissal (#127).
+        if !self.visible && !self.qa_enabled() {
+            return;
+        }
         let long_press_pending = self.pending_press.is_some();
         if long_press_pending {
             self.maybe_long_press_into_edit(now);
@@ -1080,6 +1086,7 @@ impl App {
             || self.launch_presentation.is_active()
             || self.qa_capture_due()
             || self.profile_scroll.is_some()
+            || ((!self.pending_icon_loads.is_empty() || self.icon_instances_dirty) && self.visible)
             // Only keep redrawing for the debug HUD while the window is
             // visible. `about_to_wait` ticks keep firing even after hide(),
             // so without `self.visible` the hidden window would be rendered

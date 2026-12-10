@@ -1,17 +1,28 @@
 //! Icon cache / worker / diff render adapter methods.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use crate::domain::app_diff::{AppDiff, SnapshotEntry};
 use crate::domain::app_id::AppId;
 use crate::domain::app_registry::{AppRecord, IconState};
+use crate::domain::launcher_item::LauncherItem;
 use crate::icon_cache::{CacheProbe, CachedIcon};
 use crate::icons::normalize::DecodedIcon;
 use crate::startup_timer::prefix;
 use crate::workers::icon_worker::{IconReason, IconRequest};
 
-use crate::app::state::App;
+use crate::app::state::{App, PendingIconLoad};
+
+/// Maximum cold-cache icons blitted to the atlas during a single active scroll
+/// frame so bursts of background extraction results cannot stall frame pacing.
+pub(crate) const MAX_ICON_APPLIES_PER_SCROLL_FRAME: usize = 8;
+
+fn dump_atlas_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LAUNCHPAD_DUMP_ATLAS").is_some())
+}
 
 impl App {
     #[cfg(windows)]
@@ -113,47 +124,62 @@ impl App {
         grew
     }
 
-    /// Apply one freshly-extracted (or cached) icon: write it into the slot,
-    /// update the registry UV + state, push the cell to the GPU, and refresh
-    /// the icon instance buffer so the new UV is picked up.
-    pub(crate) fn apply_icon(
+    /// Write one icon's RGBA pixels into the CPU atlas (and optionally push to
+    /// the GPU) and update its registry UV + state, without rebuilding the
+    /// render-model instance buffers or requesting a redraw.
+    ///
+    /// Separating pixel/registry ingestion from instance-buffer rebuild lets
+    /// callers batch warm-cache startup and inbox bursts so full grid rebuilds
+    /// happen at most once per batch/frame.
+    pub(crate) fn apply_icon_to_atlas(
         &mut self,
         app_id: &AppId,
         image: DecodedIcon,
         hide_tile_fill: bool,
         from_cache: bool,
-    ) {
+        upload_to_gpu: bool,
+    ) -> bool {
         let Some(slot) = self.registry.get(app_id).map(|r| r.slot) else {
-            return;
+            return false;
         };
         // `write_icon` may grow the CPU atlas if the slot is beyond the current
         // capacity. A grow recomputes *every* slot's UV (the cell grid gains
         // columns), so any app whose UV we cached before the grow now points at
         // the wrong cell → overlapping icons. When that happens we must
         // re-sync every app's UV from the new atlas before redrawing.
+        let prev_cpu_dims = (self.atlas.width(), self.atlas.height());
         let (gpu_w, gpu_h) = self
             .renderer
             .as_ref()
             .map(|r| r.icon_atlas_size())
             .unwrap_or((0, 0));
         let (x, y, this_uv) = self.atlas.write_icon(slot, &image);
-        let atlas_grew = (self.atlas.width(), self.atlas.height()) != (gpu_w, gpu_h) || gpu_w == 0;
+        let cpu_grew = (self.atlas.width(), self.atlas.height()) != prev_cpu_dims;
+        let gpu_dims_differ =
+            (self.atlas.width(), self.atlas.height()) != (gpu_w, gpu_h) || gpu_w == 0;
 
-        if atlas_grew {
-            // Full re-upload at the new dimensions, then re-sync every app's
-            // UV from the freshly-grown atlas so none sample a stale cell.
-            if let Some(r) = self.renderer.as_mut() {
-                r.upload_icon_atlas(self.atlas.rgba(), self.atlas.width(), self.atlas.height());
+        if upload_to_gpu {
+            if cpu_grew || gpu_dims_differ {
+                // Full re-upload at the new dimensions, then re-sync every app's
+                // UV from the freshly-grown atlas so none sample a stale cell.
+                if let Some(r) = self.renderer.as_mut() {
+                    r.upload_icon_atlas(self.atlas.rgba(), self.atlas.width(), self.atlas.height());
+                    self.atlas_uploaded = true;
+                }
+                if cpu_grew {
+                    self.resync_registry_uvs();
+                }
+            } else if let Some(r) = self.renderer.as_ref() {
+                // Same dimensions → cheap single-cell update.
+                r.write_icon_cell(&image.rgba, x, y, image.w, image.h);
             }
+        } else if cpu_grew {
             self.resync_registry_uvs();
-        } else if let Some(r) = self.renderer.as_ref() {
-            // Same dimensions → cheap single-cell update.
-            r.write_icon_cell(&image.rgba, x, y, image.w, image.h);
         }
         // Optional diagnostic: dump the atlas after every icon apply so we can
         // inspect the final packed layout for overlapping cells. Enabled by
         // env var. We always overwrite the same file → final state wins.
-        if std::env::var_os("LAUNCHPAD_DUMP_ATLAS").is_some() {
+        if dump_atlas_enabled() {
             crate::dump_atlas_png(&self.atlas);
         }
 
@@ -170,10 +196,153 @@ impl App {
             rec.icon_state = state;
             rec.hide_tile_fill = hide_tile_fill;
         });
-        // Refresh icon instances so the new UVs are uploaded. Cheap (hundreds
-        // of f32s) and keeps the draw call in sync with the atlas.
-        self.rebuild_icon_instances();
-        self.request_redraw();
+        true
+    }
+
+    /// Apply one freshly-extracted (or cached) icon and mark grid instances
+    /// dirty so the next frame boundary coalesces the rebuild and redraw.
+    pub(crate) fn apply_icon(
+        &mut self,
+        app_id: &AppId,
+        image: DecodedIcon,
+        hide_tile_fill: bool,
+        from_cache: bool,
+    ) {
+        if self.apply_icon_to_atlas(app_id, image, hide_tile_fill, from_cache, true) {
+            self.mark_icon_instances_dirty();
+        }
+    }
+
+    pub(crate) fn mark_icon_instances_dirty(&mut self) {
+        self.icon_instances_dirty = true;
+        self.request_icon_redraw();
+    }
+
+    pub(crate) fn request_icon_redraw(&mut self) {
+        if !self.icon_redraw_requested {
+            self.icon_redraw_requested = true;
+            #[cfg(test)]
+            {
+                self.icon_redraw_request_count += 1;
+            }
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn is_main_scroller_animating(&self) -> bool {
+        self.scroller.as_ref().is_some_and(|s| s.is_animating()) || self.profile_scroll.is_some()
+    }
+
+    /// Collect the `AppId`s (including folder preview children) currently on
+    /// the active page and its immediate neighbors so scroll-budgeted icon
+    /// ingestion prioritizes visible icons first.
+    fn visible_window_app_ids(&self) -> HashSet<AppId> {
+        let per_page = (self.layout.cols * self.layout.rows).max(1);
+        let current = self.current_page();
+        let start_page = current.saturating_sub(1);
+        let end_page = current.saturating_add(1);
+        let start_idx = start_page.saturating_mul(per_page);
+        let end_idx = end_page.saturating_add(1).saturating_mul(per_page);
+
+        let launcher_state = self.presentation_launcher_state();
+        let mut ids = HashSet::new();
+        let mut visible_idx = 0usize;
+        for item in &launcher_state.items {
+            match item {
+                LauncherItem::App(id) => {
+                    if !self.settings.shows_app(id) || self.registry.get(id).is_none() {
+                        continue;
+                    }
+                    if visible_idx >= start_idx && visible_idx < end_idx {
+                        ids.insert(id.clone());
+                    }
+                    visible_idx += 1;
+                }
+                LauncherItem::Folder(folder_id) => {
+                    let Some(folder) = launcher_state.folders.get(folder_id) else {
+                        continue;
+                    };
+                    if !folder.children.is_empty()
+                        && folder
+                            .children
+                            .iter()
+                            .all(|child| !self.settings.shows_app(child))
+                    {
+                        continue;
+                    }
+                    if visible_idx >= start_idx && visible_idx < end_idx {
+                        for child in folder
+                            .children
+                            .iter()
+                            .filter(|child| {
+                                self.settings.shows_app(child) && !launcher_state.is_hidden(child)
+                            })
+                            .take(9)
+                        {
+                            ids.insert(child.clone());
+                        }
+                    }
+                    visible_idx += 1;
+                }
+            }
+            if visible_idx >= end_idx {
+                break;
+            }
+        }
+        ids
+    }
+
+    /// Drain queued cold-cache icon loads into the atlas and registry.
+    ///
+    /// When `is_scrolling` is true, caps per-frame atlas writes to
+    /// [`MAX_ICON_APPLIES_PER_SCROLL_FRAME`] and prioritizes apps visible on
+    /// the current/adjacent pages so scroll frame pacing remains steady.
+    pub(crate) fn flush_pending_icon_loads(&mut self, is_scrolling: bool) -> usize {
+        if self.pending_icon_loads.is_empty() {
+            return 0;
+        }
+        let budget = if is_scrolling {
+            MAX_ICON_APPLIES_PER_SCROLL_FRAME
+        } else {
+            self.pending_icon_loads.len()
+        };
+        let to_apply: Vec<PendingIconLoad> =
+            if !is_scrolling || self.pending_icon_loads.len() <= budget {
+                self.pending_icon_loads.drain(..).collect()
+            } else {
+                let visible = self.visible_window_app_ids();
+                let mut priority = Vec::with_capacity(budget);
+                let mut deferred = std::collections::VecDeque::with_capacity(
+                    self.pending_icon_loads.len().saturating_sub(budget),
+                );
+                while let Some(load) = self.pending_icon_loads.pop_front() {
+                    if priority.len() < budget && visible.contains(&load.app_id) {
+                        priority.push(load);
+                    } else {
+                        deferred.push_back(load);
+                    }
+                }
+                while priority.len() < budget {
+                    let Some(load) = deferred.pop_front() else {
+                        break;
+                    };
+                    priority.push(load);
+                }
+                self.pending_icon_loads = deferred;
+                priority
+            };
+
+        let mut applied = 0usize;
+        for load in to_apply {
+            if self.apply_icon_to_atlas(&load.app_id, load.image, load.hide_tile_fill, false, true)
+            {
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            self.icon_instances_dirty = true;
+        }
+        applied
     }
 
     /// After an atlas grow, rewrite every app's cached UV from the new atlas
@@ -200,6 +369,10 @@ impl App {
     /// FullBleed classification affects both the icon UV and the backing-tile
     /// visibility, so refreshing only the icon buffer would leave a stale fill.
     pub(crate) fn rebuild_icon_instances(&mut self) {
+        #[cfg(test)]
+        {
+            self.icon_rebuild_count += 1;
+        }
         self.refresh_spring_instances();
     }
 
@@ -220,6 +393,8 @@ impl App {
     /// (names/targets/modification times) is reused, so no Start Menu rescan is needed.
     pub(crate) fn reset_icons(&mut self) {
         eprintln!("icon-cache: manual reset requested — clearing cache + re-extracting");
+        self.pending_icon_loads.clear();
+        self.icon_instances_dirty = false;
 
         // (1) Wipe the on-disk cache so the next probe is always a miss.
         match self.cache.clear_all() {
@@ -356,13 +531,32 @@ impl App {
             na.cmp(&nb)
         });
 
+        // Pre-size the CPU atlas once for all discovered slots before writing
+        // cached icons so warm-cache startup never triggers repeated mid-loop
+        // atlas reallocations or per-icon GPU uploads. When the atlas has not
+        // yet been uploaded at these dimensions, `relayout()` ->
+        // `ensure_atlas_uploaded()` below performs a single full GPU upload.
+        let needed = self.registry.slot_count().max(1);
+        let atlas_grew = self.atlas.ensure_capacity(needed);
+        if atlas_grew {
+            self.resync_registry_uvs();
+        }
+        let defer_gpu_upload = !self.atlas_uploaded
+            || atlas_grew
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.icon_atlas_size() != (self.atlas.width(), self.atlas.height()));
+
         // Pass 1: apply cached icons for the first page first.
         for id in display_order.iter().take(per_page) {
-            cached_applied += self.apply_cache_if_available(id, &new_snapshot[id]);
+            cached_applied +=
+                self.apply_cache_if_available(id, &new_snapshot[id], !defer_gpu_upload);
         }
         // Pass 2: apply cached icons for the remaining pages.
         for id in display_order.iter().skip(per_page) {
-            cached_applied += self.apply_cache_if_available(id, &new_snapshot[id]);
+            cached_applied +=
+                self.apply_cache_if_available(id, &new_snapshot[id], !defer_gpu_upload);
         }
 
         // Pass 3: queue extraction requests in display order (first-page misses
@@ -437,7 +631,13 @@ impl App {
 
     /// Apply a cached icon for `id` if the cache holds a valid entry and the
     /// app isn't already loaded. Returns 1 if applied, 0 otherwise.
-    pub(crate) fn apply_cache_if_available(&mut self, id: &AppId, entry: &SnapshotEntry) -> usize {
+    /// Does not rebuild grid instances; callers relayout once after the batch.
+    pub(crate) fn apply_cache_if_available(
+        &mut self,
+        id: &AppId,
+        entry: &SnapshotEntry,
+        upload_to_gpu: bool,
+    ) -> usize {
         let probe = CacheProbe {
             app_id: id,
             source_modified_at: entry.source_modified_at,
@@ -458,17 +658,23 @@ impl App {
                         eprintln!("icon-cache: display name update failed for {id}: {error}");
                     }
                 }
-                self.apply_cached_icon(id, cached);
+                self.apply_cached_icon_batch(id, cached, upload_to_gpu);
                 1
             }
             _ => 0,
         }
     }
 
-    /// Apply a cache-served icon without going through the worker.
-    pub(crate) fn apply_cached_icon(&mut self, app_id: &AppId, cached: CachedIcon) {
+    /// Apply a cache-served icon during a batch ingest/diff without triggering
+    /// per-icon grid rebuilds or redraw requests.
+    pub(crate) fn apply_cached_icon_batch(
+        &mut self,
+        app_id: &AppId,
+        cached: CachedIcon,
+        upload_to_gpu: bool,
+    ) {
         let hide_tile_fill = cached.category == crate::icons::IconCategory::FullBleed;
-        self.apply_icon(app_id, cached.image, hide_tile_fill, true);
+        self.apply_icon_to_atlas(app_id, cached.image, hide_tile_fill, true, upload_to_gpu);
     }
 
     /// Apply a refresh diff: add new apps, update changed ones (re-extracting
@@ -497,15 +703,15 @@ impl App {
                 )
             });
 
-        // Removals.
+        // Removals: clear all CPU slots first and upload the atlas at most once
+        // after the batch (or piggyback on the full upload if the atlas grows).
+        let mut removed_any_slot = false;
         for id in &diff.removed {
             let slot = self.registry.get(id).map(|r| r.slot);
             self.registry.remove(id);
             if let Some(s) = slot {
                 self.atlas.clear_slot(s);
-                if let Some(r) = self.renderer.as_mut() {
-                    r.upload_icon_atlas(self.atlas.rgba(), self.atlas.width(), self.atlas.height());
-                }
+                removed_any_slot = true;
             }
             let _ = self.cache.forget(id);
             self.snapshot.remove(id);
@@ -555,6 +761,20 @@ impl App {
             }
         }
 
+        // Pre-size atlas once for newly added apps before applying cached icons.
+        let needed = self.registry.slot_count().max(1);
+        let atlas_grew = self.atlas.ensure_capacity(needed);
+        if atlas_grew {
+            self.resync_registry_uvs();
+        }
+        let defer_gpu_upload = removed_any_slot
+            || !self.atlas_uploaded
+            || atlas_grew
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.icon_atlas_size() != (self.atlas.width(), self.atlas.height()));
+
         // Re-extract (or serve from cache) the changed icons.
         let mut requests = Vec::new();
         for id in &changed_ids {
@@ -577,7 +797,7 @@ impl App {
                             eprintln!("icon-cache: display name update failed for {id}: {error}");
                         }
                     }
-                    self.apply_cached_icon(id, cached);
+                    self.apply_cached_icon_batch(id, cached, !defer_gpu_upload);
                 }
                 _ => {
                     self.registry.update(id, |rec| {
@@ -596,6 +816,13 @@ impl App {
                         reason: IconReason::Updated,
                     });
                 }
+            }
+        }
+        if removed_any_slot && !atlas_grew && self.atlas_uploaded {
+            // Cleared cells keep the same atlas dimensions, so push one full
+            // atlas upload to clear them on the GPU before relayout.
+            if let Some(r) = self.renderer.as_mut() {
+                r.upload_icon_atlas(self.atlas.rgba(), self.atlas.width(), self.atlas.height());
             }
         }
 
@@ -617,5 +844,295 @@ impl App {
         if let Err(e) = self.cache.retain_and_touch(&present) {
             eprintln!("icon-cache: retain_and_touch failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::WorkerMessage;
+    use crate::icon_cache::{self, CachedIcon, IconCache};
+    use crate::icons::normalize::TARGET;
+    use crate::icons::IconCategory;
+    use crate::scroll::{Phase, Scroller};
+    use crate::ui_model::render_model::IconSource;
+    use crate::workers::icon_worker::IconResult;
+    use std::sync::Arc;
+
+    fn solid_icon(rgba_pixel: [u8; 4]) -> DecodedIcon {
+        let mut rgba = Vec::with_capacity((TARGET * TARGET * 4) as usize);
+        for _ in 0..(TARGET * TARGET) {
+            rgba.extend_from_slice(&rgba_pixel);
+        }
+        DecodedIcon {
+            w: TARGET,
+            h: TARGET,
+            rgba,
+        }
+    }
+
+    fn snapshot_entry(index: usize) -> (AppId, SnapshotEntry) {
+        let id = AppId::from_normalized(format!("app-{index:03}"));
+        let entry = SnapshotEntry {
+            app_id: id.clone(),
+            name: format!("App {index:03}"),
+            link_path: format!("/Applications/App{index:03}.app"),
+            source_modified_at: 1_000,
+            target_path: format!("/Applications/App{index:03}.app"),
+            target_modified_at: 1_000,
+            icon_location: String::new(),
+            icon_index: 0,
+            provider_icon: None,
+            version: String::new(),
+            publisher: String::new(),
+            identifier: String::new(),
+            launch_arguments: None,
+        };
+        (id, entry)
+    }
+
+    #[test]
+    fn warm_cache_ingest_batches_without_per_icon_rebuilds() {
+        let cache = Arc::new(IconCache::open_in_memory().expect("in-memory cache"));
+        let mut snapshot = BTreeMap::new();
+        for i in 0..80 {
+            let (id, entry) = snapshot_entry(i);
+            cache
+                .put(&CachedIcon {
+                    app_id: id.clone(),
+                    link_path: entry.link_path.clone(),
+                    display_name: entry.name.clone(),
+                    source_modified_at: entry.source_modified_at,
+                    target_path: entry.target_path.clone(),
+                    target_modified_at: entry.target_modified_at,
+                    icon_location: entry.icon_location.clone(),
+                    icon_index: entry.icon_index,
+                    provider_icon: None,
+                    image: solid_icon([200, 100, 50, 255]),
+                    extracted_at_version: icon_cache::EXTRACTION_VERSION,
+                    category: IconCategory::FullBleed,
+                    scale: 1.0,
+                })
+                .expect("seed cache");
+            snapshot.insert(id, entry);
+        }
+
+        let mut app = App::new_headless_for_test(cache);
+        app.ingest_snapshot(snapshot, true);
+
+        // Pre-sized atlas + batched warm-cache ingestion must NOT run
+        // rebuild_icon_instances() once per cached icon (previously O(N^2)).
+        assert_eq!(app.icon_rebuild_count, 0);
+        assert_eq!(app.icon_redraw_request_count, 0);
+        assert!(app.atlas.capacity() >= 80);
+        let icons = app.render_model.icons.as_ref().expect("icons built");
+        assert_eq!(icons.len(), 80);
+        assert!(icons
+            .iter()
+            .all(|icon| matches!(icon.source, IconSource::AtlasUv(_))));
+    }
+
+    #[test]
+    fn cold_inbox_batch_and_multiple_wakeups_coalesce_to_single_rebuild_and_redraw() {
+        let cache = Arc::new(IconCache::open_in_memory().expect("in-memory cache"));
+        let mut snapshot = BTreeMap::new();
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let (id, entry) = snapshot_entry(i);
+            ids.push(id.clone());
+            snapshot.insert(id, entry);
+        }
+
+        let mut app = App::new_headless_for_test(cache);
+        app.ingest_snapshot(snapshot, true);
+        // Put the first two apps inside a folder so we also verify folder
+        // preview UVs update after a coalesced rebuild.
+        assert!(app
+            .launcher_state
+            .create_folder_from_apps(&ids[0], &ids[1], "Tools")
+            .is_some());
+        app.relayout();
+        app.icon_rebuild_count = 0;
+        app.icon_redraw_request_count = 0;
+
+        // Wave 1: 20 icons arrive in a single inbox drain.
+        {
+            let mut inbox = app.inbox.lock().unwrap();
+            for id in &ids[..20] {
+                inbox.push(WorkerMessage::Icon(IconResult::Loaded {
+                    app_id: id.clone(),
+                    image: solid_icon([10, 200, 30, 255]),
+                    hide_tile_fill: false,
+                }));
+            }
+        }
+        app.drain_inbox();
+        assert_eq!(app.icon_rebuild_count, 0);
+        assert_eq!(app.icon_redraw_request_count, 1);
+        assert!(app.icon_instances_dirty);
+
+        // Wave 2: 10 more icons arrive via separate wakeups BEFORE the next
+        // frame boundary. Redraw requests must coalesce to 1 and no full
+        // rebuild should have fired yet.
+        for id in &ids[20..30] {
+            app.inbox
+                .lock()
+                .unwrap()
+                .push(WorkerMessage::Icon(IconResult::Loaded {
+                    app_id: id.clone(),
+                    image: solid_icon([30, 100, 220, 255]),
+                    hide_tile_fill: true,
+                }));
+            app.drain_inbox();
+        }
+        assert_eq!(app.icon_rebuild_count, 0);
+        assert_eq!(app.icon_redraw_request_count, 1);
+
+        // Frame boundary flush: exactly 1 rebuild updates every app + folder preview.
+        app.icon_redraw_requested = false;
+        if app.icon_instances_dirty {
+            app.rebuild_icon_instances();
+        }
+        assert_eq!(app.icon_rebuild_count, 1);
+        assert!(!app.icon_instances_dirty);
+
+        let icons = app.render_model.icons.as_ref().expect("icons built");
+        let uv_count = icons
+            .iter()
+            .filter(|icon| matches!(icon.source, IconSource::AtlasUv(_)))
+            .count();
+        // 28 top-level apps + 2 folder preview miniatures = 30 loaded icons.
+        assert_eq!(uv_count, 30);
+    }
+
+    #[test]
+    fn active_scroll_budgets_icon_loads_and_prioritizes_visible_page() {
+        let cache = Arc::new(IconCache::open_in_memory().expect("in-memory cache"));
+        let mut snapshot = BTreeMap::new();
+        let mut ids = Vec::new();
+        for i in 0..80 {
+            let (id, entry) = snapshot_entry(i);
+            ids.push(id.clone());
+            snapshot.insert(id, entry);
+        }
+
+        let mut app = App::new_headless_for_test(cache);
+        app.ingest_snapshot(snapshot, true);
+        let bounds = app.layout.bounds(1280.0);
+        let mut scroller = Scroller::new(bounds);
+        scroller.phase = Phase::Settling;
+        app.scroller = Some(scroller);
+        app.icon_rebuild_count = 0;
+
+        // Queue off-screen page-2 apps FIRST, then page-0 visible apps LAST.
+        {
+            let mut inbox = app.inbox.lock().unwrap();
+            for id in ids.iter().skip(70).take(10) {
+                inbox.push(WorkerMessage::Icon(IconResult::Loaded {
+                    app_id: id.clone(),
+                    image: solid_icon([10, 20, 30, 255]),
+                    hide_tile_fill: false,
+                }));
+            }
+            for id in ids.iter().take(4) {
+                inbox.push(WorkerMessage::Icon(IconResult::Loaded {
+                    app_id: id.clone(),
+                    image: solid_icon([200, 210, 220, 255]),
+                    hide_tile_fill: false,
+                }));
+            }
+        }
+        app.drain_inbox();
+        // While scrolling, drain_inbox queues without stalling mid-event.
+        assert_eq!(app.pending_icon_loads.len(), 14);
+        assert_eq!(app.icon_rebuild_count, 0);
+
+        // One scroll frame applies at most MAX_ICON_APPLIES_PER_SCROLL_FRAME,
+        // prioritizing the 4 visible page-0 apps ahead of the off-screen tail.
+        let applied = app.flush_pending_icon_loads(true);
+        assert_eq!(applied, MAX_ICON_APPLIES_PER_SCROLL_FRAME);
+        assert_eq!(
+            app.pending_icon_loads.len(),
+            14 - MAX_ICON_APPLIES_PER_SCROLL_FRAME
+        );
+        for id in ids.iter().take(4) {
+            assert_eq!(
+                app.registry.get(id).map(|r| r.icon_state),
+                Some(IconState::Loaded),
+                "visible page icon {id} must be prioritized during active scroll"
+            );
+        }
+
+        // Once scrolling settles, the remaining pending icons flush completely.
+        let rest = app.flush_pending_icon_loads(false);
+        assert_eq!(rest, 14 - MAX_ICON_APPLIES_PER_SCROLL_FRAME);
+        assert!(app.pending_icon_loads.is_empty());
+    }
+
+    #[test]
+    #[ignore = "explicit headless release CPU benchmark"]
+    fn benchmark_icon_ingestion_warm_and_cold() {
+        const APP_COUNT: usize = 150;
+        let cache = Arc::new(IconCache::open_in_memory().expect("in-memory cache"));
+        let mut warm_snapshot = BTreeMap::new();
+        let mut ids = Vec::with_capacity(APP_COUNT);
+        for i in 0..APP_COUNT {
+            let (id, entry) = snapshot_entry(i);
+            cache
+                .put(&CachedIcon {
+                    app_id: id.clone(),
+                    link_path: entry.link_path.clone(),
+                    display_name: entry.name.clone(),
+                    source_modified_at: entry.source_modified_at,
+                    target_path: entry.target_path.clone(),
+                    target_modified_at: entry.target_modified_at,
+                    icon_location: entry.icon_location.clone(),
+                    icon_index: entry.icon_index,
+                    provider_icon: None,
+                    image: solid_icon([180, 90, 40, 255]),
+                    extracted_at_version: icon_cache::EXTRACTION_VERSION,
+                    category: IconCategory::FullBleed,
+                    scale: 1.0,
+                })
+                .expect("seed cache");
+            ids.push(id.clone());
+            warm_snapshot.insert(id, entry);
+        }
+
+        let mut warm_app = App::new_headless_for_test(Arc::clone(&cache));
+        let t0 = std::time::Instant::now();
+        warm_app.ingest_snapshot(warm_snapshot.clone(), true);
+        let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "warm_cache ingest_snapshot ({APP_COUNT} apps): {warm_ms:.3}ms rebuilds={} redraws={}",
+            warm_app.icon_rebuild_count, warm_app.icon_redraw_request_count
+        );
+
+        let cold_cache = Arc::new(IconCache::open_in_memory().expect("in-memory cold cache"));
+        let mut cold_app = App::new_headless_for_test(cold_cache);
+        cold_app.ingest_snapshot(warm_snapshot, true);
+        cold_app.icon_rebuild_count = 0;
+        cold_app.icon_redraw_request_count = 0;
+
+        let t1 = std::time::Instant::now();
+        {
+            let mut inbox = cold_app.inbox.lock().unwrap();
+            for id in &ids {
+                inbox.push(WorkerMessage::Icon(IconResult::Loaded {
+                    app_id: id.clone(),
+                    image: solid_icon([40, 160, 220, 255]),
+                    hide_tile_fill: false,
+                }));
+            }
+        }
+        cold_app.drain_inbox();
+        if cold_app.icon_instances_dirty {
+            cold_app.rebuild_icon_instances();
+        }
+        let cold_batch_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "cold_cache drain_inbox+flush ({APP_COUNT} icons): {cold_batch_ms:.3}ms rebuilds={} redraws={}",
+            cold_app.icon_rebuild_count, cold_app.icon_redraw_request_count
+        );
     }
 }

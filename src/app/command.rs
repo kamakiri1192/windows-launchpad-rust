@@ -182,9 +182,10 @@ impl App {
         self.pending_press = None;
         self.launch_presentation.cancel();
         self.input_router.reset();
-        // Drop any in-progress search / IME composition so the next summon
-        // starts clean.
-        self.control.press_close();
+        // Drop any in-progress search / IME composition and snap back to the
+        // resting pill so the next summon starts clean and no collapse
+        // animation spins redraw requests while hidden (#127).
+        self.control.reset_to_idle();
         self.relayout();
         // Reset scroll to page 0 so the next appearance doesn't land mid-page.
         if let Some(s) = self.scroller.as_mut() {
@@ -194,7 +195,6 @@ impl App {
         }
         self.last_page = 0;
         self.visible = false;
-        self.request_redraw();
     }
 
     /// Hide the launcher after a transparent-area click and, on Windows, send
@@ -1140,5 +1140,25 @@ mod tests {
         assert!(!encoded.contains([' ', '\n', '&', '#', '+', '?']));
         let decoded = urlencoding::decode(encoded).expect("valid percent-encoding");
         assert_eq!(decoded, build_chatgpt_prompt(&info));
+    }
+
+    #[test]
+    fn hide_resets_bottom_control_to_idle_without_lingering_collapse() {
+        let cache = std::sync::Arc::new(crate::icon_cache::IconCache::open_in_memory().unwrap());
+        let mut app = App::new_headless_for_test(cache);
+        app.control.open_search();
+        app.control.mode = crate::features::bottom_control::Mode::Field;
+        app.control.query = "safari".to_string();
+        app.control.expand = 1.0;
+
+        app.hide();
+
+        assert!(!app.visible);
+        assert_eq!(
+            app.control.mode,
+            crate::features::bottom_control::Mode::Pill
+        );
+        assert_eq!(app.control.expand, 0.0);
+        assert!(app.control.query.is_empty());
     }
 }

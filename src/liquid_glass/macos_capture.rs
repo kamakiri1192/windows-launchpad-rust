@@ -1,5 +1,6 @@
 //! Continuous ScreenCaptureKit backdrop capture for macOS 14 and later.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -19,6 +20,7 @@ use super::capture::{
 
 const CAPTURE_SCALE_ENV: &str = "LAUNCHPAD_MACOS_CAPTURE_SCALE";
 const CAPTURE_QUEUE_DEPTH: u32 = 2;
+const IOSURFACE_TEXTURE_CACHE_CAPACITY: usize = 8;
 const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 const REGION_ALIGNMENT: u32 = 32;
 const REGION_HYSTERESIS: u32 = 16;
@@ -139,6 +141,96 @@ impl StreamStats {
     }
 }
 
+/// Bounded LRU cache of Metal `wgpu::Texture` wrappers keyed by
+/// `(IOSurfaceID, width, height)`.
+///
+/// ScreenCaptureKit recycles a small ring buffer of IOSurfaces; reusing the
+/// Metal texture wrapper avoids allocating and destroying a fresh Metal texture
+/// on every frame (#137). Non-global surfaces (`IOSurfaceID == 0`) bypass the
+/// cache, and deactivation / geometry changes clear all entries promptly so
+/// backing IOSurfaces are released when capture stops or resizes.
+#[derive(Default)]
+struct IoSurfaceTextureCache {
+    entries: VecDeque<CachedIoSurfaceTexture>,
+    #[cfg(test)]
+    imports: usize,
+    #[cfg(test)]
+    hits: usize,
+}
+
+struct CachedIoSurfaceTexture {
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+}
+
+impl IoSurfaceTextureCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get_or_import(
+        &mut self,
+        device: &wgpu::Device,
+        pixel_buffer: &CVPixelBuffer,
+    ) -> Result<wgpu::Texture, String> {
+        use objc2_io_surface::IOSurfaceRef;
+
+        let surface = pixel_buffer
+            .get_io_surface()
+            .ok_or_else(|| "ScreenCaptureKit frame is not backed by an IOSurface".to_owned())?;
+        let width = pixel_buffer.width() as u32;
+        let height = pixel_buffer.height() as u32;
+        if width == 0 || height == 0 {
+            return Err("ScreenCaptureKit returned an empty IOSurface".to_owned());
+        }
+        let surface_ref = unsafe { &*surface.as_ptr().cast::<IOSurfaceRef>() };
+        self.get_or_import_surface_ref(device, surface_ref, width, height)
+    }
+
+    fn get_or_import_surface_ref(
+        &mut self,
+        device: &wgpu::Device,
+        surface_ref: &objc2_io_surface::IOSurfaceRef,
+        width: u32,
+        height: u32,
+    ) -> Result<wgpu::Texture, String> {
+        let surface_id = surface_ref.id();
+        if surface_id != 0 {
+            if let Some(pos) = self.entries.iter().position(|entry| {
+                entry.surface_id == surface_id && entry.width == width && entry.height == height
+            }) {
+                let entry = self.entries.remove(pos).expect("position valid");
+                let texture = entry.texture.clone();
+                self.entries.push_front(entry);
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                return Ok(texture);
+            }
+        }
+        let texture = import_iosurface_ref_texture(device, surface_ref, width, height)?;
+        #[cfg(test)]
+        {
+            self.imports += 1;
+        }
+        if surface_id != 0 {
+            if self.entries.len() >= IOSURFACE_TEXTURE_CACHE_CAPACITY {
+                self.entries.pop_back();
+            }
+            self.entries.push_front(CachedIoSurfaceTexture {
+                surface_id,
+                width,
+                height,
+                texture: texture.clone(),
+            });
+        }
+        Ok(texture)
+    }
+}
+
 /// UI-thread endpoint for a persistent ScreenCaptureKit stream. Frame callbacks
 /// retain only the newest CVPixelBuffer; Metal imports its IOSurface without a
 /// CPU pixel conversion or upload.
@@ -151,6 +243,7 @@ pub struct MacOsScreenCapture {
     region_initialized: bool,
     active: bool,
     fallback_reason: Option<String>,
+    texture_cache: IoSurfaceTextureCache,
 }
 
 fn capture_scale_override() -> Option<f64> {
@@ -257,6 +350,7 @@ pub fn create_monitor_capture(
         region_initialized: false,
         active: true,
         fallback_reason: None,
+        texture_cache: IoSurfaceTextureCache::default(),
     }))
 }
 
@@ -520,15 +614,22 @@ impl BackdropCapture for MacOsScreenCapture {
             return;
         }
         self.active = active;
+        if !active {
+            self.texture_cache.clear();
+        }
         self.shared.lock().unwrap().set_active(active);
         self.publish_control();
     }
 
     fn on_window_moved(&mut self, x: i32, y: i32, scale_factor: f64) {
+        let prev_output = self.geometry.output_size();
         self.geometry.window_x = x;
         self.geometry.window_y = y;
         self.geometry.scale_factor = scale_factor;
         self.geometry.output_scale = output_scale(scale_factor, self.scale_override);
+        if self.geometry.output_size() != prev_output {
+            self.texture_cache.clear();
+        }
         self.publish_control();
     }
 
@@ -543,6 +644,7 @@ impl BackdropCapture for MacOsScreenCapture {
         self.region_initialized = true;
         if next != self.geometry.region {
             self.geometry.region = next;
+            self.texture_cache.clear();
             self.publish_control();
         }
     }
@@ -561,6 +663,7 @@ impl BackdropCapture for MacOsScreenCapture {
             self.geometry.window_height = height;
             self.geometry.region = self.geometry.region.clamped_to(width, height);
             self.region_initialized = false;
+            self.texture_cache.clear();
             self.publish_control();
         }
 
@@ -568,7 +671,10 @@ impl BackdropCapture for MacOsScreenCapture {
         match outcome {
             Some(CaptureOutcome::Frame(frame)) if frame.geometry == self.geometry => {
                 let (frame_width, frame_height) = frame.geometry.output_size();
-                match import_iosurface_texture(device, &frame.pixel_buffer) {
+                match self
+                    .texture_cache
+                    .get_or_import(device, &frame.pixel_buffer)
+                {
                     Ok(texture) => {
                         self.fallback_reason = None;
                         Some(GpuCaptureFrame::Ephemeral(EphemeralGpuCaptureFrame {
@@ -599,26 +705,21 @@ impl BackdropCapture for MacOsScreenCapture {
     }
 }
 
-fn import_iosurface_texture(
+fn import_iosurface_ref_texture(
     device: &wgpu::Device,
-    pixel_buffer: &CVPixelBuffer,
+    surface_ref: &objc2_io_surface::IOSurfaceRef,
+    width: u32,
+    height: u32,
 ) -> Result<wgpu::Texture, String> {
-    use objc2_io_surface::IOSurfaceRef;
     use objc2_metal::{
         MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTextureDescriptor, MTLTextureType,
         MTLTextureUsage,
     };
     use wgpu::hal::api::Metal;
 
-    let surface = pixel_buffer
-        .get_io_surface()
-        .ok_or_else(|| "ScreenCaptureKit frame is not backed by an IOSurface".to_owned())?;
-    let width = pixel_buffer.width() as u32;
-    let height = pixel_buffer.height() as u32;
     if width == 0 || height == 0 {
         return Err("ScreenCaptureKit returned an empty IOSurface".to_owned());
     }
-    let surface_ref = unsafe { &*surface.as_ptr().cast::<IOSurfaceRef>() };
     let hal_device =
         unsafe { device.as_hal::<Metal>() }.ok_or("wgpu device is not using the Metal backend")?;
     let descriptor = unsafe {
@@ -803,5 +904,195 @@ mod tests {
                 height: 120,
             }
         ));
+    }
+
+    #[test]
+    fn iosurface_texture_cache_reuses_metal_texture_without_holding_use_count() {
+        use objc2::rc::Retained;
+        use objc2::{class, msg_send};
+        use objc2_foundation::{NSDictionary, NSObject, NSString};
+        use objc2_io_surface::IOSurfaceRef;
+        use std::ffi::c_void;
+
+        extern "C" {
+            fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        fn create_test_iosurface(width: u32, height: u32) -> *mut c_void {
+            unsafe {
+                let ns_number = class!(NSNumber);
+                let num = |v: u32| -> Retained<NSObject> {
+                    msg_send![ns_number, numberWithUnsignedInt: v]
+                };
+                let bool_true: Retained<NSObject> = msg_send![ns_number, numberWithBool: true];
+                let keys: Vec<Retained<NSString>> = [
+                    "IOSurfaceWidth",
+                    "IOSurfaceHeight",
+                    "IOSurfaceBytesPerElement",
+                    "IOSurfaceBytesPerRow",
+                    "IOSurfacePixelFormat",
+                    "IOSurfaceIsGlobal",
+                ]
+                .into_iter()
+                .map(NSString::from_str)
+                .collect();
+                let vals: Vec<Retained<NSObject>> = vec![
+                    num(width),
+                    num(height),
+                    num(4),
+                    num(width * 4),
+                    num(BGRA_PIXEL_FORMAT),
+                    bool_true,
+                ];
+                let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+                let val_refs: Vec<&NSObject> = vals.iter().map(|v| &**v).collect();
+                let dict = NSDictionary::from_slices(&key_refs, &val_refs);
+                let ptr = IOSurfaceCreate(Retained::as_ptr(&dict).cast::<c_void>());
+                assert!(!ptr.is_null(), "IOSurfaceCreate failed");
+                ptr
+            }
+        }
+
+        let raw_surface = create_test_iosurface(64, 64);
+        struct SurfaceGuard(*mut c_void);
+        impl Drop for SurfaceGuard {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0.cast()) };
+            }
+        }
+        let _guard = SurfaceGuard(raw_surface);
+        let surface_ref = unsafe { &*raw_surface.cast::<IOSurfaceRef>() };
+        let id = surface_ref.id();
+        let use_count_before = surface_ref.use_count();
+        eprintln!("Real IOSurface id={id} use_count_before={use_count_before}");
+        assert_ne!(id, 0, "global IOSurface should have non-zero IOSurfaceID");
+
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, _queue) = adapter.request_device(&Default::default()).await.unwrap();
+
+            let mut cache = IoSurfaceTextureCache::default();
+            let t1 = cache
+                .get_or_import_surface_ref(&device, surface_ref, 64, 64)
+                .expect("first import");
+            let use_count_after_first = surface_ref.use_count();
+            let t2 = cache
+                .get_or_import_surface_ref(&device, surface_ref, 64, 64)
+                .expect("second import");
+            let use_count_after_second = surface_ref.use_count();
+            eprintln!(
+                "Real IOSurface id={id} imports={} hits={} use_count_after_first={} use_count_after_second={}",
+                cache.imports, cache.hits, use_count_after_first, use_count_after_second
+            );
+            assert_eq!(cache.imports, 1);
+            assert_eq!(cache.hits, 1);
+            assert_eq!(use_count_after_first, use_count_before);
+            assert_eq!(use_count_after_second, use_count_before);
+            drop((t1, t2));
+            cache.clear();
+            assert!(cache.entries.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "explicit headless release Metal IOSurface benchmark"]
+    fn benchmark_iosurface_metal_import_vs_cache() {
+        use objc2::rc::Retained;
+        use objc2::{class, msg_send};
+        use objc2_foundation::{NSDictionary, NSObject, NSString};
+        use objc2_io_surface::IOSurfaceRef;
+        use std::ffi::c_void;
+
+        extern "C" {
+            fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        struct SurfaceGuard(*mut c_void);
+        impl Drop for SurfaceGuard {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0.cast()) };
+            }
+        }
+
+        let create_surface = |width: u32, height: u32| -> SurfaceGuard {
+            unsafe {
+                let ns_number = class!(NSNumber);
+                let num = |v: u32| -> Retained<NSObject> {
+                    msg_send![ns_number, numberWithUnsignedInt: v]
+                };
+                let bool_true: Retained<NSObject> = msg_send![ns_number, numberWithBool: true];
+                let keys: Vec<Retained<NSString>> = [
+                    "IOSurfaceWidth",
+                    "IOSurfaceHeight",
+                    "IOSurfaceBytesPerElement",
+                    "IOSurfaceBytesPerRow",
+                    "IOSurfacePixelFormat",
+                    "IOSurfaceIsGlobal",
+                ]
+                .into_iter()
+                .map(NSString::from_str)
+                .collect();
+                let vals: Vec<Retained<NSObject>> = vec![
+                    num(width),
+                    num(height),
+                    num(4),
+                    num(width * 4),
+                    num(BGRA_PIXEL_FORMAT),
+                    bool_true,
+                ];
+                let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
+                let val_refs: Vec<&NSObject> = vals.iter().map(|v| &**v).collect();
+                let dict = NSDictionary::from_slices(&key_refs, &val_refs);
+                let ptr = IOSurfaceCreate(Retained::as_ptr(&dict).cast::<c_void>());
+                assert!(!ptr.is_null(), "IOSurfaceCreate failed");
+                SurfaceGuard(ptr)
+            }
+        };
+
+        // 3 surfaces at 1280x801 matches ScreenCaptureKit's Retina ring buffer.
+        let surfaces = [
+            create_surface(1280, 801),
+            create_surface(1280, 801),
+            create_surface(1280, 801),
+        ];
+
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = instance.request_adapter(&Default::default()).await.unwrap();
+            let (device, _queue) = adapter.request_device(&Default::default()).await.unwrap();
+
+            const FRAMES: usize = 600;
+            let t0 = std::time::Instant::now();
+            for i in 0..FRAMES {
+                let surface_ref = unsafe { &*surfaces[i % 3].0.cast::<IOSurfaceRef>() };
+                let tex = import_iosurface_ref_texture(&device, surface_ref, 1280, 801)
+                    .expect("uncached import");
+                drop(tex);
+            }
+            let uncached_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / FRAMES as f64;
+
+            let mut cache = IoSurfaceTextureCache::default();
+            let t1 = std::time::Instant::now();
+            for i in 0..FRAMES {
+                let surface_ref = unsafe { &*surfaces[i % 3].0.cast::<IOSurfaceRef>() };
+                let tex = cache
+                    .get_or_import_surface_ref(&device, surface_ref, 1280, 801)
+                    .expect("cached import");
+                drop(tex);
+            }
+            let cached_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / FRAMES as f64;
+
+            eprintln!(
+                "IOSurface 1280x801 Metal import ({FRAMES} frames, 3-surface ring): uncached={uncached_us:.2}us/frame cached={cached_us:.2}us/frame ({:.1}x faster, imports={}, hits={})",
+                uncached_us / cached_us.max(0.001),
+                cache.imports,
+                cache.hits
+            );
+        });
     }
 }

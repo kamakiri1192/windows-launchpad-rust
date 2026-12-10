@@ -132,7 +132,7 @@ fn resolved_motion(shape: GlassShape) -> vec3<f32> {
     return vec3<f32>(cos(rot), sin(rot), abs(wave) * 2.0);
 }
 
-fn resolved_center(shape: GlassShape) -> vec2<f32> {
+fn resolved_center_with_launch(shape: GlassShape, launch_progress: f32, launch_scale: f32) -> vec2<f32> {
     var center = shape.center;
     if shape.shape_type == 4u || shape.shape_type == 5u || shape.shape_type == 6u {
         let motion = resolved_motion(shape);
@@ -149,17 +149,22 @@ fn resolved_center(shape: GlassShape) -> vec2<f32> {
     if shape.shape_type == 0u || shape.shape_type == 4u || shape.shape_type == 5u {
         center.x = center.x + u.scroll_x;
     }
-    let progress = shape_launch_progress(shape);
-    if progress < 1.0 {
+    if launch_progress < 1.0 {
         let pivot = shape.center + vec2<f32>(u.scroll_x, 0.0);
-        center = pivot + (center - pivot) * shape_launch_scale(shape)
-            + launch_gather_offset(pivot, u.presentation_frame, progress, u.presentation_start_offset);
+        center = pivot + (center - pivot) * launch_scale
+            + launch_gather_offset(pivot, u.presentation_frame, launch_progress, u.presentation_start_offset);
     }
     return center;
 }
 
-fn resolved_local(shape: GlassShape, pixel: vec2<f32>) -> vec2<f32> {
-    let center = resolved_center(shape);
+fn resolved_center(shape: GlassShape) -> vec2<f32> {
+    let progress = shape_launch_progress(shape);
+    let scale = select(1.0, mix(u.presentation.z, 1.0, progress), progress < 1.0);
+    return resolved_center_with_launch(shape, progress, scale);
+}
+
+fn resolved_local(shape: GlassShape, pixel: vec2<f32>, launch_progress: f32, launch_scale: f32) -> vec2<f32> {
+    let center = resolved_center_with_launch(shape, launch_progress, launch_scale);
     var local = pixel - center;
     if shape.shape_type == 5u || shape.shape_type == 6u {
         // Rotate the sample point by the inverse parent wiggle so the rounded
@@ -172,13 +177,22 @@ fn resolved_local(shape: GlassShape, pixel: vec2<f32>) -> vec2<f32> {
             local.x * sinr + local.y * cosr,
         );
     }
-    return local / max(shape_launch_scale(shape), 0.001);
+    if launch_progress < 1.0 {
+        return local / max(launch_scale, 0.001);
+    }
+    return local;
 }
 
 struct SceneSample {
     distance: f32,
     tint: vec4<f32>,
     opacity: f32,
+};
+
+struct SceneEvaluation {
+    scene: SceneSample,
+    frame_d: f32,
+    control_d: f32,
 };
 
 fn resolved_tint(shape: GlassShape) -> vec4<f32> {
@@ -203,7 +217,11 @@ fn smooth_union_sample(a: SceneSample, b: SceneSample, k: f32) -> SceneSample {
     return result;
 }
 
-fn scene_sample(pixel: vec2<f32>) -> SceneSample {
+// Evaluate the scene SDF, fixed frame clip SDF, and control SDF in a single
+// pass over `shapes`. Preserves exact sequential union order, first-matching
+// frame semantics, per-shape clipping, and inside-tint precedence while
+// avoiding 3x redundant buffer loads and duplicate SDF math.
+fn evaluate_scene(pixel: vec2<f32>) -> SceneEvaluation {
     var result: SceneSample;
     result.distance = 1.0e6;
     result.tint = u.glass_color;
@@ -211,12 +229,13 @@ fn scene_sample(pixel: vec2<f32>) -> SceneSample {
     var inside_tint = u.glass_color;
     var inside_distance = -1.0e6;
     var inside_found = false;
+    var frame_d = 1.0e6;
+    var frame_found = false;
+    var control_d = 1.0e6;
+
     let count = min(u.shape_count, arrayLength(&shapes));
     for (var i = 0u; i < count; i = i + 1u) {
         let shape = shapes[i];
-        if shape.shape_type == 3u {
-            continue;
-        }
         // Per-shape clip: if clip_rect has positive width, only contribute
         // inside that rounded rectangle.
         if (shape.clip_rect.z > 0.0) {
@@ -224,14 +243,30 @@ fn scene_sample(pixel: vec2<f32>) -> SceneSample {
                 continue;
             }
         }
-        let local = resolved_local(shape, pixel);
-        let half_size = shape.size * 0.5;
-        let shape_d = sdf_rrect(local, half_size, shape.radius) * shape_launch_scale(shape);
+        if shape.shape_type == 3u {
+            if !frame_found {
+                frame_d = sdf_rrect(pixel - shape.center, shape.size * 0.5, shape.radius);
+                frame_found = true;
+            }
+            continue;
+        }
+        let launch_progress = shape_launch_progress(shape);
+        let launch_scale = select(1.0, mix(u.presentation.z, 1.0, launch_progress), launch_progress < 1.0);
+        let local = resolved_local(shape, pixel, launch_progress, launch_scale);
+        let raw_d = sdf_rrect(local, shape.size * 0.5, shape.radius);
+        if shape.shape_type == 1u && !frame_found {
+            frame_d = raw_d;
+            frame_found = true;
+        }
+        if shape.shape_type == 2u || shape.shape_type == 6u {
+            control_d = smooth_union(control_d, raw_d, u.blend);
+        }
+        let shape_d = raw_d * launch_scale;
         let shape_tint = resolved_tint(shape);
         var shape_sample: SceneSample;
         shape_sample.distance = shape_d;
         shape_sample.tint = shape_tint;
-        shape_sample.opacity = shape_launch_progress(shape);
+        shape_sample.opacity = launch_progress;
         result = smooth_union_sample(result, shape_sample, u.blend);
 
         // A nested surface can be geometrically swallowed by a larger smooth
@@ -247,53 +282,11 @@ fn scene_sample(pixel: vec2<f32>) -> SceneSample {
     if inside_found {
         result.tint = inside_tint;
     }
-    return result;
-}
-
-// Signed distance to the fixed page frame (the shape_type == 1 shape). Tiles'
-// halos are clipped to this so they never spill past the frame while scrolling.
-fn frame_sdf(pixel: vec2<f32>) -> f32 {
-    let count = min(u.shape_count, arrayLength(&shapes));
-    var d = 1.0e6;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let shape = shapes[i];
-        if shape.shape_type == 1u || shape.shape_type == 3u {
-            // Clip the frame shape itself if it carries a per-shape clip.
-            if (shape.clip_rect.z > 0.0) {
-                if (!point_in_rounded_rect(pixel, shape.clip_rect, shape.clip_radius)) {
-                    continue;
-                }
-            }
-            let local = pixel - shape.center;
-            d = sdf_rrect(local, shape.size * 0.5, shape.radius);
-            return d;
-        }
-    }
-    return d;
-}
-
-// Signed distance to frame-independent controls (shape_type == 2, or animated
-// control == 6). These live outside the page frame and must NOT be clipped to
-// it. Multiple control shapes are smooth-unioned so paired capsules can
-// visibly attach and separate.
-fn control_sdf(pixel: vec2<f32>) -> f32 {
-    let count = min(u.shape_count, arrayLength(&shapes));
-    var d = 1.0e6;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let shape = shapes[i];
-        if shape.shape_type == 2u || shape.shape_type == 6u {
-            // Per-shape clip for control shapes.
-            if (shape.clip_rect.z > 0.0) {
-                if (!point_in_rounded_rect(pixel, shape.clip_rect, shape.clip_radius)) {
-                    continue;
-                }
-            }
-            let local = resolved_local(shape, pixel);
-            let shape_d = sdf_rrect(local, shape.size * 0.5, shape.radius);
-            d = smooth_union(d, shape_d, u.blend);
-        }
-    }
-    return d;
+    var eval: SceneEvaluation;
+    eval.scene = result;
+    eval.frame_d = frame_d;
+    eval.control_d = control_d;
+    return eval;
 }
 
 fn encode_displacement(v: vec2<f32>) -> vec2<f32> {
@@ -316,17 +309,18 @@ fn empty_output() -> FsOut {
 @fragment
 fn fs_main(@builtin(position) frag_coord: vec4<f32>) -> FsOut {
     let pixel = frag_coord.xy;
-    let scene = scene_sample(pixel);
+    let eval = evaluate_scene(pixel);
+    let scene = eval.scene;
     let sd = scene.distance;
     let alpha = 1.0 - smoothstep(-2.0, 0.0, sd);
 
     // Clip the scrolling glass (frame + halos) to the fixed page frame so
     // scrolling halos never bleed past the frame's rounded edge.
-    let fd = frame_sdf(pixel);
+    let fd = eval.frame_d;
     let frame_clipped = alpha * (1.0 - smoothstep(-2.0, 0.0, fd));
     // The bottom control lives outside the frame; it is clipped only to its
     // own capsule, never to the frame.
-    let cd = control_sdf(pixel);
+    let cd = eval.control_d;
     let control_alpha = alpha * (1.0 - smoothstep(-2.0, 0.0, cd));
     let clipped_alpha = max(frame_clipped, control_alpha) * scene.opacity;
 

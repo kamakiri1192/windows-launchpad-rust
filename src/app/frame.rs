@@ -45,6 +45,7 @@ impl App {
         if !self.visible && !self.qa_enabled() {
             return;
         }
+        self.icon_redraw_requested = false;
         let now = Instant::now();
         let vp = self.viewport_phys();
 
@@ -81,6 +82,11 @@ impl App {
             .as_ref()
             .map(|s| s.is_animating())
             .unwrap_or(false);
+
+        // Apply queued cold-cache icons once per frame, capping work and
+        // prioritizing visible pages while scrolling (#204).
+        let scrolling_for_icons = scroller_animating || self.profile_scroll.is_some();
+        self.flush_pending_icon_loads(scrolling_for_icons);
 
         // If the glyph atlas grew during the previous frame's label/layout
         // work, the retained grid label quads still reference the old UV
@@ -212,10 +218,11 @@ impl App {
         }
 
         // Advance the per-tile position springs and re-push the
-        // instance buffers if any are still sliding (reorder animation).
+        // instance buffers if any are still sliding (reorder animation) or if
+        // one or more icons arrived since the last rebuild.
         let springs_animating = self.step_tile_springs(anim_dt);
-        if springs_animating {
-            self.refresh_spring_instances();
+        if springs_animating || self.icon_instances_dirty {
+            self.rebuild_icon_instances();
         }
         let folder_child_springs_animating = self.step_folder_child_springs(anim_dt);
 
@@ -380,6 +387,7 @@ impl App {
             || launch_animating
             || self.editing
             || self.profile_scroll.is_some()
+            || (!self.pending_icon_loads.is_empty() && self.visible)
             // Debug HUD drives a continuous redraw, but only while the
             // launcher is actually visible. Without `self.visible` here the
             // loop keeps rendering the hidden window at vsync rate after
