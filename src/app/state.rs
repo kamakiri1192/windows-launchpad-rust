@@ -13,7 +13,7 @@
 //! [`super::command`], per-frame work in [`super::frame`], and renderer/text
 //! adapters in [`super::render`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -167,6 +167,13 @@ impl PendingPress {
 pub type Inbox = Mutex<Vec<WorkerMessage>>;
 
 #[derive(Debug)]
+pub(crate) struct PendingIconLoad {
+    pub app_id: AppId,
+    pub image: crate::icons::normalize::DecodedIcon,
+    pub hide_tile_fill: bool,
+}
+
+#[derive(Debug)]
 pub enum WorkerMessage {
     Icon(crate::workers::icon_worker::IconResult),
     Refresh(RefreshMessage),
@@ -220,7 +227,7 @@ impl ProfileScroll {
 
 /// Owns the renderer (which owns the window) plus all app/icon state.
 pub struct App {
-    pub event_proxy: EventLoopProxy<UserEvent>,
+    pub event_proxy: Option<EventLoopProxy<UserEvent>>,
     pub renderer: Option<Renderer>,
     pub scroller: Option<Scroller>,
     pub text: Option<crate::renderer::text_engine::TextRenderer>,
@@ -254,6 +261,22 @@ pub struct App {
     pub atlas: IconAtlas,
     /// True once the atlas texture has been allocated+uploaded at least once.
     pub atlas_uploaded: bool,
+    /// Queued cold-cache icon results waiting to be blitted to the atlas.
+    /// During active page scrolling we apply a small visible-page-prioritized
+    /// budget per frame so bursts of background icon extractions never stall
+    /// scroll frame pacing.
+    pub(crate) pending_icon_loads: VecDeque<PendingIconLoad>,
+    /// Set whenever one or more icons have been written to the atlas/registry
+    /// since the last grid tile/icon instance rebuild. Flushed at most once
+    /// per frame in `tick_frame` (coalesced across multiple inbox wakeups).
+    pub(crate) icon_instances_dirty: bool,
+    /// Coalesces `request_redraw()` calls from multiple icon inbox wakeups
+    /// within the same frame interval.
+    pub(crate) icon_redraw_requested: bool,
+    #[cfg(test)]
+    pub(crate) icon_rebuild_count: usize,
+    #[cfg(test)]
+    pub(crate) icon_redraw_request_count: usize,
     /// Most recent Start Menu snapshot (for diffing on the UI thread when an
     /// inline scan is needed; the watcher also keeps its own).
     pub snapshot: BTreeMap<AppId, SnapshotEntry>,
@@ -468,6 +491,32 @@ impl App {
         worker: WorkerHandle,
         input_routing_publisher: crate::input_routing::InputRoutingPublisher,
     ) -> Self {
+        Self::new_inner(
+            Some(event_proxy),
+            timer,
+            cache,
+            inbox,
+            Some(worker),
+            input_routing_publisher,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless_for_test(cache: Arc<IconCache>) -> Self {
+        let timer = crate::startup_timer::get();
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let input_routing_publisher = crate::input_routing::InputRoutingPublisher::default();
+        Self::new_inner(None, timer, cache, inbox, None, input_routing_publisher)
+    }
+
+    fn new_inner(
+        event_proxy: Option<EventLoopProxy<UserEvent>>,
+        timer: StartupTimer,
+        cache: Arc<IconCache>,
+        inbox: Arc<Inbox>,
+        worker: Option<WorkerHandle>,
+        input_routing_publisher: crate::input_routing::InputRoutingPublisher,
+    ) -> Self {
         let profile_edit = std::env::var_os("LAUNCHPAD_PROFILE_EDIT").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         if profile_edit {
@@ -500,10 +549,17 @@ impl App {
             settings_reset_pending: false,
             atlas: IconAtlas::new(64),
             atlas_uploaded: false,
+            pending_icon_loads: VecDeque::new(),
+            icon_instances_dirty: false,
+            icon_redraw_requested: false,
+            #[cfg(test)]
+            icon_rebuild_count: 0,
+            #[cfg(test)]
+            icon_redraw_request_count: 0,
             snapshot: BTreeMap::new(),
             cache,
             inbox,
-            _worker: Some(worker),
+            _worker: worker,
             scale_factor: 1.0,
             pointer_phys_x: 0.0,
             pointer_phys_y: 0.0,

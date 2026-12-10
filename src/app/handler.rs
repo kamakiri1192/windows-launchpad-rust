@@ -193,7 +193,9 @@ impl ApplicationHandler<UserEvent> for App {
                 crate::platform::macos::input_passthrough::MacInputPassthrough::install(
                     &window,
                     self.input_routing_publisher.clone(),
-                    self.event_proxy.clone(),
+                    self.event_proxy
+                        .clone()
+                        .expect("event_proxy must be present in resumed()"),
                     self.scroll_clock_origin,
                 );
             if self._macos_input.is_none() {
@@ -232,7 +234,9 @@ impl ApplicationHandler<UserEvent> for App {
         let renderer = pollster::block_on(Renderer::new(
             window,
             &self.layout,
-            self.event_proxy.clone(),
+            self.event_proxy
+                .clone()
+                .expect("event_proxy must be present in resumed()"),
             !self.qa_enabled(),
         ))
         .expect("init renderer");

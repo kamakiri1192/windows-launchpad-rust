@@ -963,11 +963,17 @@ impl App {
     }
 
     /// Drain the shared inbox and dispatch each message.
+    ///
+    /// Multiple `IconResult::Loaded` messages in the same drain (and across
+    /// back-to-back wakeups before the next frame boundary) are batched so we
+    /// never rebuild the full grid instance buffers or spam `request_redraw()`
+    /// once per icon (#204).
     pub(crate) fn drain_inbox(&mut self) {
         let messages: Vec<WorkerMessage> = {
             let mut g = self.inbox.lock().expect("inbox poisoned");
             std::mem::take(&mut *g)
         };
+        let mut icons_queued = false;
         for msg in messages {
             match msg {
                 WorkerMessage::Icon(IconResult::Loaded {
@@ -975,7 +981,13 @@ impl App {
                     image,
                     hide_tile_fill,
                 }) => {
-                    self.apply_icon(&app_id, image, hide_tile_fill, false);
+                    self.pending_icon_loads
+                        .push_back(crate::app::state::PendingIconLoad {
+                            app_id,
+                            image,
+                            hide_tile_fill,
+                        });
+                    icons_queued = true;
                 }
                 WorkerMessage::Icon(IconResult::Failed { app_id, error }) => {
                     self.fail_icon(&app_id, error);
@@ -1016,6 +1028,18 @@ impl App {
                 WorkerMessage::Refresh(RefreshMessage::Diff(diff)) => {
                     self.apply_diff(diff);
                 }
+            }
+        }
+        if icons_queued {
+            // While idle, blit the entire batch into the atlas right away and
+            // defer the single instance-buffer rebuild to the frame boundary.
+            // During active page scrolling, let `tick_frame` apply a bounded,
+            // visible-page-prioritized slice per frame.
+            if !self.is_main_scroller_animating() {
+                self.flush_pending_icon_loads(false);
+            }
+            if self.icon_instances_dirty || !self.pending_icon_loads.is_empty() {
+                self.request_icon_redraw();
             }
         }
     }

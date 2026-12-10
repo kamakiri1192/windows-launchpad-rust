@@ -122,6 +122,11 @@ impl IconCache {
         Ok(cache)
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_in_memory() -> Result<Self, String> {
+        open_at(Path::new(":memory:"))
+    }
+
     /// Load the cached entry for `probe`, *if* it is still valid per the
     /// invalidation rules. Returns `Ok(None)` when there is no entry or it is
     /// stale (caller should re-extract).
