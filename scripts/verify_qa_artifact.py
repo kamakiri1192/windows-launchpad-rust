@@ -40,6 +40,7 @@ def verify(root: Path, require_default_scenarios: bool = True) -> None:
             "context-menu-open",
             "context-menu-dismiss",
             "context-menu-trackpad-secondary-click",
+            "launcher-dismiss",
         }
         missing = expected - scenarios
         if missing:
@@ -75,6 +76,36 @@ def verify_manifest(manifest_path: Path) -> str:
     if not isinstance(scenario, str) or not scenario:
         fail(f"{manifest_path} has no scenario name")
     required_states: dict[str, bool] = {}
+    if scenario == "launcher-dismiss":
+        closing = [frame for frame in frames if frame.get("launcher_closing")]
+        hidden = [frame for frame in frames if frame.get("launcher_visible") is False]
+        required_states.update(
+            {
+                "multiple visible dismissal frames": len(closing) >= 10
+                and all(frame.get("launcher_visible") is True for frame in closing),
+                "fade during dismissal": any(
+                    0 < frame.get("launcher_presentation", [0, 0])[1] < 1
+                    for frame in closing
+                ),
+                "transparent hidden endpoint": bool(hidden)
+                and all(frame.get("launcher_presentation", [1, 1])[:2] == [0, 0] for frame in hidden),
+                "reveal interrupted by Esc": any(
+                    950 <= frame["elapsed_ms"] < 1100 and frame.get("launcher_closing")
+                    for frame in frames
+                ),
+                "summon reverses dismissal": any(
+                    1350 <= frame["elapsed_ms"] < 1650
+                    and frame.get("launcher_visible")
+                    and not frame.get("launcher_closing")
+                    for frame in frames
+                ),
+                "native close uses dismissal": any(
+                    1650 <= frame["elapsed_ms"] < 1850 and frame.get("launcher_closing")
+                    for frame in frames
+                ),
+                "final hidden state": frames[-1].get("launcher_visible") is False,
+            }
+        )
     if scenario in {"folder-interactions", "folder-creation"}:
         required_states["folder open"] = any(frame.get("folder_open") for frame in frames)
     elif scenario in {
@@ -122,6 +153,49 @@ def verify_manifest(manifest_path: Path) -> str:
                     for frame in frames
                 ),
             }
+        )
+    elif scenario == "macos-initial-folder-layout-reset":
+        counts: list[int] = []
+        for frame in frames:
+            count = frame.get("top_level_item_count")
+            if count is not None and (not counts or counts[-1] != count):
+                counts.append(count)
+        required_states["classification, undo, reset, undo (39/217/39/217 items)"] = (
+            counts == [39, 217, 39, 217]
+        )
+        required_states["development folder opens with fourteen children"] = any(
+            frame.get("folder_open") and frame.get("active_folder_child_count") == 14
+            for frame in frames
+        )
+        required_states["avatar folder opens with nine children"] = any(
+            frame.get("folder_open") and frame.get("active_folder_child_count") == 9
+            for frame in frames
+        )
+        required_states["second main page is reachable"] = any(
+            frame.get("pager_position_x", 0) is not None
+            and frame.get("pager_position_x", 0) < -1200
+            and frame.get("pager_surface") == "main"
+            and not frame.get("folder_open")
+            for frame in frames
+        )
+        required_states["page gesture contract passed"] = (
+            manifest.get("scroll_assertions", {}).get("passed") is True
+        )
+        direct_ids = {
+            "app:mac:com.apple.AppStore", "app:mac:com.google.Chrome", "app:mac:com.apple.Safari",
+            "app:mac:com.valvesoftware.steam", "app:mac:com.apple.systempreferences",
+            "app:mac:com.apple.calculator",
+        }
+        required_states["exactly six reviewed apps and thirty-three folders"] = any(
+            frame.get("top_level_item_count") == 39
+            and set(i for i in frame.get("top_level_item_ids", []) if not i.startswith("folder:")) == direct_ids
+            and len([i for i in frame.get("top_level_item_ids", []) if i.startswith("folder:")]) == 33
+            for frame in frames
+        )
+        required_states["undo restores all 217 fixture IDs"] = any(
+            frame.get("top_level_item_count") == 217
+            and len(set(frame.get("top_level_item_ids", []))) == 217
+            for frame in frames
         )
     missing = [name for name, present in required_states.items() if not present]
     if missing:
